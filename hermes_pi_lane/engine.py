@@ -1,0 +1,710 @@
+"""One pi child in RPC mode, with command correlation and settle detection.
+
+Design rules that this file follows, and why:
+
+* Every command carries an id. The response is matched by id, never by
+  order, because pi handles commands asynchronously. A missing response
+  raises CommandTimeout. The lane never hangs.
+* Completion is ``agent_settled``, never ``agent_end``. Retries,
+  compaction, steering and follow-ups can all follow ``agent_end``.
+* stdout is drained without pause. pi honours backpressure, so a reader
+  that stops stalls the child.
+* stdout is data only. stderr is kept in a small tail for diagnosis and is
+  never parsed.
+* Every child starts in its own process group, so a stop also reaches the
+  bash children that pi started.
+* An extension dialog is cancelled by default. A dialog that is ignored
+  stalls the run, and a silent approval would change what the run did.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+
+from . import config, protocol
+from .errors import (
+    CommandRejected,
+    CommandTimeout,
+    LaneBusy,
+    LaneDead,
+    ProtocolError,
+)
+
+_IS_WINDOWS = os.name == "nt"
+
+
+def new_lane_id() -> str:
+    return "pi-" + uuid.uuid4().hex[:8]
+
+
+def _cap(text: str, limit: int = config.MAX_RETURN_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    head = text[: limit // 2]
+    tail = text[-limit // 2 :]
+    omitted = len(text) - len(head) - len(tail)
+    return f"{head}\n\n... [{omitted} characters omitted; read the log file for the full text] ...\n\n{tail}"
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _kill_tree(pid: int, sig: int) -> None:
+    """Signal the whole process group, or the whole tree on Windows."""
+    if _IS_WINDOWS:
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            check=False,
+        )
+        return
+    try:
+        os.killpg(os.getpgid(pid), sig)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if _IS_WINDOWS:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return str(pid) in (result.stdout or "")
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@dataclass
+class LaneSpec:
+    cwd: str
+    session_id: str | None = None
+    model: str | None = None
+    provider: str | None = None
+    thinking: str | None = None
+    tools: str | None = None
+    trust: bool = False
+    pi_path: str | None = None
+    purpose: str = "lane"
+    extra_args: tuple[str, ...] = field(default_factory=tuple)
+
+    def argv(self, pi_path: str) -> list[str]:
+        args = [pi_path, "--mode", "rpc"]
+        if self.session_id:
+            args.extend(["--session-id", self.session_id])
+        else:
+            args.append("--no-session")
+        if self.provider:
+            args.extend(["--provider", self.provider])
+        if self.model:
+            args.extend(["--model", self.model])
+        if self.thinking:
+            args.extend(["--thinking", self.thinking])
+        if self.tools:
+            args.extend(["--tools", self.tools])
+        args.append("--approve" if self.trust else "--no-approve")
+        args.extend(self.extra_args)
+        return args
+
+
+_USAGE_KEYS = {
+    "input": ("input", "input_tokens", "inputTokens", "promptTokens", "prompt_tokens"),
+    "output": ("output", "output_tokens", "outputTokens", "completionTokens", "completion_tokens"),
+    "total": ("total", "total_tokens", "totalTokens"),
+    "cache_read": ("cacheRead", "cache_read", "cacheReadTokens"),
+    "cost": ("cost", "totalCost", "total_cost"),
+}
+
+
+def _read_int(block: dict, names: tuple[str, ...]) -> int:
+    for name in names:
+        value = block.get(name)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            return int(value)
+    return 0
+
+
+def _collect_usage(message: dict) -> dict:
+    """Pull token counts out of an assistant message, tolerantly."""
+    out = {"input": 0, "output": 0, "total": 0, "cache_read": 0, "cost": 0.0}
+    usage = message.get("usage")
+    if not isinstance(usage, dict):
+        return out
+    for key, names in _USAGE_KEYS.items():
+        if key == "cost":
+            raw = None
+            for name in names:
+                if name in usage:
+                    raw = usage[name]
+                    break
+            if isinstance(raw, dict):
+                raw = raw.get("total", raw.get("totalCost"))
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                out["cost"] = float(raw)
+            continue
+        out[key] = _read_int(usage, names)
+    if not out["total"]:
+        out["total"] = out["input"] + out["output"]
+    return out
+
+
+def _message_text(message: dict) -> str | None:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return None
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "".join(parts) if parts else None
+
+
+class Lane:
+    """A single long-lived pi RPC child."""
+
+    def __init__(self, lane_id: str, spec: LaneSpec, log_path: str | None = None):
+        self.lane_id = lane_id
+        self.spec = spec
+        self.log_path = log_path
+
+        self.proc: subprocess.Popen | None = None
+        self.pid: int = 0
+        self.started_at: str = _now()
+
+        self._write_lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._pending: dict[str, threading.Event] = {}
+        self._pending_commands: dict[str, str] = {}
+        self._results: dict[str, dict] = {}
+        self._pending_lock = threading.Lock()
+        self._counter = 0
+
+        self._splitter = protocol.LineSplitter()
+        self._log = None
+        self._reader: threading.Thread | None = None
+        self._stderr_reader: threading.Thread | None = None
+        self.stderr_tail: deque = deque(maxlen=200)
+
+        # Run tracking.
+        self.run_gen = 0
+        self.settled_gen = 0
+        self.starting = True
+        self.dead = False
+        self.dead_reason: str | None = None
+        self.last_aborted = False
+        self.tool_calls = 0
+        self.last_tool: str | None = None
+        self.last_error: str | None = None
+        self.tokens = {"input": 0, "output": 0, "total": 0, "cache_read": 0, "cost": 0.0}
+        self._text_parts: list[str] = []
+        self._last_text = ""
+
+        self.events: deque = deque(maxlen=config.EVENT_RING)
+        self.dialogs: deque = deque(maxlen=50)
+        self.state_info: dict = {}
+
+    # ------------------------------------------------------------------ start
+
+    def start(self, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
+        from .capabilities import find_pi
+
+        pi_path = find_pi(self.spec.pi_path)
+        argv = self.spec.argv(pi_path)
+        if self.log_path:
+            try:
+                os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+                self._log = open(self.log_path, "ab", buffering=0)
+            except OSError:
+                self._log = None
+        kwargs: dict = {}
+        if _IS_WINDOWS:
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            self.proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=self.spec.cwd,
+                **kwargs,
+            )
+        except OSError as exc:
+            self._mark_dead(f"Could not start pi: {exc}")
+            raise LaneDead(
+                f"Could not start pi at {pi_path!r}.",
+                fix="Run `pi --version` by hand and check that the working directory exists.",
+                cwd=self.spec.cwd,
+            ) from exc
+        self.pid = self.proc.pid
+        self._reader = threading.Thread(
+            target=self._read_stdout, name=f"{self.lane_id}-out", daemon=True
+        )
+        self._reader.start()
+        self._stderr_reader = threading.Thread(
+            target=self._read_stderr, name=f"{self.lane_id}-err", daemon=True
+        )
+        self._stderr_reader.start()
+        try:
+            data = self.command({"type": "get_state"}, timeout)
+        except Exception:
+            self.kill()
+            raise
+        self.state_info = data if isinstance(data, dict) else {}
+        self.starting = False
+        return self.state_info
+
+    # --------------------------------------------------------------- plumbing
+
+    def _next_id(self) -> str:
+        self._counter += 1
+        return f"{self.lane_id}-{self._counter}"
+
+    def _write(self, obj: dict) -> None:
+        data = protocol.encode(obj)
+        with self._write_lock:
+            proc = self.proc
+            if proc is None or proc.stdin is None or proc.stdin.closed:
+                raise LaneDead(
+                    f"Lane {self.lane_id} has no open stdin.",
+                    fix="Start a new lane, or resume the session with pi_delegate.",
+                    lane=self.lane_id,
+                )
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                self._mark_dead(f"stdin write failed: {exc}")
+                raise LaneDead(
+                    f"Lane {self.lane_id} lost its stdin.",
+                    fix="The pi child exited. Start a new lane, or resume the session with pi_delegate.",
+                    lane=self.lane_id,
+                ) from exc
+
+    def command(self, obj: dict, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
+        """Send one command and return its response data, matched by id."""
+        command_name = str(obj.get("type") or "")
+        payload = dict(obj)
+        command_id = payload.get("id") or self._next_id()
+        payload["id"] = command_id
+        event = threading.Event()
+        with self._pending_lock:
+            self._pending[command_id] = event
+            self._pending_commands[command_id] = command_name
+            self._results.pop(command_id, None)
+        try:
+            self._write(payload)
+            if not event.wait(timeout):
+                raise CommandTimeout(
+                    f"pi did not answer the {command_name!r} command within {timeout:.0f} s.",
+                    fix="Read the lane logs. If the child is stuck, call pi_lane with action=abort.",
+                    lane=self.lane_id,
+                    command=command_name,
+                    timeout_s=timeout,
+                )
+            record = self._results.pop(command_id, None)
+        finally:
+            with self._pending_lock:
+                self._pending.pop(command_id, None)
+                self._pending_commands.pop(command_id, None)
+                self._results.pop(command_id, None)
+        if record is None:
+            if self.dead:
+                raise LaneDead(
+                    f"Lane {self.lane_id} died before it answered {command_name!r}.",
+                    fix="Read the lane logs, then start a new lane or resume the session "
+                        "with pi_delegate.",
+                    lane=self.lane_id,
+                    reason=self.dead_reason,
+                )
+            raise ProtocolError(
+                f"The {command_name!r} command was resolved without a record.",
+                fix="This is a plugin fault. Report it with the lane log path.",
+                lane=self.lane_id,
+            )
+        if record.get("success") is False or record.get("error"):
+            detail = record.get("error") or "the command reported failure"
+            if isinstance(detail, dict):
+                detail = detail.get("message") or json.dumps(detail, ensure_ascii=False)
+            raise CommandRejected(
+                f"pi rejected the {command_name!r} command: {detail}",
+                fix="Check the argument against `pi --help`. The run was not started.",
+                lane=self.lane_id,
+                command=command_name,
+            )
+        data = record.get("data")
+        return data if isinstance(data, dict) else {}
+
+    # ----------------------------------------------------------------- reader
+
+    def _read_stdout(self) -> None:
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
+        read = getattr(proc.stdout, "read1", None) or proc.stdout.read
+        try:
+            while True:
+                chunk = read(65536)
+                if not chunk:
+                    break
+                for line in self._splitter.feed(chunk):
+                    record = protocol.decode(line)
+                    if record is None:
+                        self._log_raw(line, kind="unparsed")
+                        continue
+                    self._handle(record)
+        except (ValueError, OSError) as exc:
+            self._mark_dead(f"stdout read failed: {exc}")
+        finally:
+            tail = self._splitter.finish()
+            if tail:
+                self._log_raw(tail, kind="partial")
+            self._on_eof()
+
+    def _read_stderr(self) -> None:
+        proc = self.proc
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            for raw in iter(proc.stderr.readline, b""):
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line:
+                    self.stderr_tail.append(line)
+        except (ValueError, OSError):
+            pass
+
+    def _on_eof(self) -> None:
+        code = None
+        if self.proc is not None:
+            try:
+                code = self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                code = None
+        reason = f"pi exited with code {code}." if code is not None else "pi closed stdout."
+        with self._cond:
+            if not self.dead:
+                self.dead = True
+                self.dead_reason = reason
+            self._cond.notify_all()
+        with self._pending_lock:
+            for event in self._pending.values():
+                event.set()
+
+    def _handle(self, record: dict) -> None:
+        kind = record.get("type")
+        if kind == "response":
+            self._resolve(record)
+            return
+        if kind == "extension_ui_request":
+            self._answer_dialog(record)
+            return
+        self._record_event(record)
+
+    def _resolve(self, record: dict) -> None:
+        command_id = record.get("id")
+        if not isinstance(command_id, str):
+            command_id = None
+        with self._pending_lock:
+            event = self._pending.get(command_id) if command_id else None
+            if event is None:
+                # A build may omit the id. Match by command name when the
+                # answer is unambiguous; otherwise drop it.
+                command = record.get("command")
+                candidates = [
+                    key
+                    for key, name in self._pending_commands.items()
+                    if name == command
+                ]
+                if len(candidates) == 1:
+                    command_id = candidates[0]
+                    event = self._pending.get(command_id)
+            if event is None or command_id is None:
+                return
+            self._results[command_id] = record
+        event.set()
+
+    def _answer_dialog(self, record: dict) -> None:
+        dialog_id = record.get("id")
+        method = record.get("method") or record.get("kind") or "unknown"
+        self.dialogs.append({"at": _now(), "method": method, "id": dialog_id})
+        try:
+            self._write(
+                {
+                    "type": "extension_ui_response",
+                    "id": dialog_id,
+                    "cancelled": True,
+                }
+            )
+        except LaneDead:
+            return
+        self._record_event(
+            {
+                "type": "lane_dialog_cancelled",
+                "method": method,
+                "note": "RPC mode has no user surface here, so the dialog was cancelled.",
+            }
+        )
+
+    def _record_event(self, record: dict) -> None:
+        kind = record.get("type") or ""
+        summary = {"at": _now(), "type": kind}
+        with self._cond:
+            if kind == "agent_start":
+                self.run_gen += 1
+                self._text_parts = []
+                self.last_aborted = False
+            elif kind == "message_update":
+                delta = record.get("assistantMessageEvent")
+                if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                    text = delta.get("delta")
+                    if isinstance(text, str):
+                        self._text_parts.append(text)
+                        summary["delta_chars"] = len(text)
+            elif kind == "message_end":
+                message = record.get("message")
+                if isinstance(message, dict):
+                    if message.get("role") == "assistant":
+                        authoritative = _message_text(message)
+                        if authoritative is not None:
+                            self._last_text = authoritative
+                        usage = _collect_usage(message)
+                        for key in self.tokens:
+                            self.tokens[key] += usage.get(key, 0)
+                        summary["tokens"] = usage.get("total", 0)
+            elif kind == "tool_execution_start":
+                self.tool_calls += 1
+                self.last_tool = record.get("toolName") or record.get("name") or "tool"
+                summary["tool"] = self.last_tool
+            elif kind == "tool_execution_end":
+                failed = record.get("isError") or record.get("error")
+                if failed:
+                    self.last_error = f"tool {record.get('toolName') or 'tool'} failed"
+            elif kind == "agent_settled":
+                self.settled_gen = max(self.run_gen, self.settled_gen)
+                self.last_aborted = bool(record.get("aborted"))
+                if self._text_parts and not self._last_text:
+                    self._last_text = "".join(self._text_parts)
+                summary["aborted"] = self.last_aborted
+            self.events.append(summary)
+            self._cond.notify_all()
+        self._log_raw(protocol.encode(record)[:-1])
+
+    def _log_raw(self, line: bytes, kind: str = "record") -> None:
+        log = self._log
+        if log is None:
+            return
+        try:
+            log.write(line + b"\n")
+        except OSError:
+            self._log = None
+
+    def _mark_dead(self, reason: str) -> None:
+        with self._cond:
+            self.dead = True
+            self.dead_reason = reason
+            self._cond.notify_all()
+        with self._pending_lock:
+            for event in self._pending.values():
+                event.set()
+
+    # --------------------------------------------------------------- commands
+
+    def prompt(self, message: str, *, behavior: str | None = None,
+               timeout: float = config.PROMPT_TIMEOUT_S) -> dict:
+        command: dict = {"type": "prompt", "message": message}
+        if behavior:
+            command["streamingBehavior"] = behavior
+        return self.command(command, timeout)
+
+    def steer(self, message: str, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
+        return self.command({"type": "steer", "message": message}, timeout)
+
+    def follow_up(self, message: str, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
+        return self.command({"type": "follow_up", "message": message}, timeout)
+
+    def abort(self, timeout: float = config.ABORT_TIMEOUT_S) -> dict:
+        return self.command({"type": "abort"}, timeout)
+
+    def get_state(self, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
+        return self.command({"type": "get_state"}, timeout)
+
+    def get_stats(self, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
+        return self.command({"type": "get_session_stats"}, timeout)
+
+    def clear_queue(self, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
+        return self.command({"type": "clear_queue"}, timeout)
+
+    # ---------------------------------------------------------------- waiting
+
+    def begin_run(self) -> int:
+        with self._cond:
+            return self.run_gen
+
+    def wait_run(self, generation: int, timeout: float) -> dict:
+        """Wait until a run that started after ``generation`` settles."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        target: int | None = None
+        with self._cond:
+            while target is None:
+                if self.dead:
+                    return self._settle_result(False, "dead")
+                if self.run_gen > generation:
+                    target = self.run_gen
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return self._settle_result(False, "timeout")
+                self._cond.wait(min(remaining, 1.0))
+            while self.settled_gen < target:
+                if self.dead:
+                    return self._settle_result(False, "dead")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return self._settle_result(False, "timeout")
+                self._cond.wait(min(remaining, 1.0))
+            return self._settle_result(True, None)
+
+    def _settle_result(self, settled: bool, reason: str | None) -> dict:
+        return {
+            "settled": settled,
+            "reason": reason,
+            "aborted": self.last_aborted,
+            "text": _cap(self._last_text),
+            "tokens": dict(self.tokens),
+            "tool_calls": self.tool_calls,
+            "dead": self.dead,
+            "dead_reason": self.dead_reason,
+        }
+
+    def wait_idle(self, timeout: float) -> dict:
+        """Wait until the lane has no run in flight."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while self.run_gen == 0 or self.settled_gen < self.run_gen:
+                if self.dead:
+                    return self._settle_result(False, "dead")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return self._settle_result(False, "timeout")
+                self._cond.wait(min(remaining, 1.0))
+            return self._settle_result(True, None)
+
+    # -------------------------------------------------------------- lifecycle
+
+    def is_running(self) -> bool:
+        with self._cond:
+            return self.run_gen > self.settled_gen
+
+    def snapshot(self) -> dict:
+        with self._cond:
+            if self.dead:
+                state = "dead"
+            elif self.starting:
+                state = "starting"
+            elif self.run_gen > self.settled_gen:
+                state = "running"
+            else:
+                state = "idle"
+            return {
+                "lane_id": self.lane_id,
+                "state": state,
+                "purpose": self.spec.purpose,
+                "pid": self.pid,
+                "cwd": self.spec.cwd,
+                "session_id": self.spec.session_id,
+                "model": self.spec.model,
+                "provider": self.spec.provider,
+                "thinking": self.spec.thinking,
+                "tools": self.spec.tools,
+                "trust": self.spec.trust,
+                "started_at": self.started_at,
+                "tool_calls": self.tool_calls,
+                "last_tool": self.last_tool,
+                "last_error": self.last_error,
+                "tokens": dict(self.tokens),
+                "last_text": _cap(self._last_text),
+                "dead_reason": self.dead_reason,
+                "log_path": self.log_path,
+                "dialogs_cancelled": len(self.dialogs),
+            }
+
+    def close_input(self) -> None:
+        proc = self.proc
+        if proc is not None and proc.stdin is not None and not proc.stdin.closed:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def terminate(self) -> None:
+        if self.proc is None:
+            return
+        if _IS_WINDOWS:
+            _kill_tree(self.pid, 0)
+            return
+        _kill_tree(self.pid, 15)
+
+    def kill(self) -> None:
+        if self.proc is None:
+            return
+        _kill_tree(self.pid, 9)
+
+    def stop(self, grace: float = config.STOP_GRACE_S) -> dict:
+        """Orderly shutdown: close stdin, wait, then kill the group."""
+        if self.proc is None:
+            return {"stopped": True, "exit_code": None}
+        self.close_input()
+        try:
+            code = self.proc.wait(timeout=grace)
+            return {"stopped": True, "exit_code": code, "forced": False}
+        except subprocess.TimeoutExpired:
+            pass
+        self.terminate()
+        try:
+            code = self.proc.wait(timeout=config.TERM_GRACE_S)
+            return {"stopped": True, "exit_code": code, "forced": True}
+        except subprocess.TimeoutExpired:
+            pass
+        self.kill()
+        try:
+            code = self.proc.wait(timeout=config.TERM_GRACE_S)
+        except subprocess.TimeoutExpired:
+            code = None
+        return {"stopped": True, "exit_code": code, "forced": True, "killed": True}
+
+
+def require_idle(lane: Lane) -> None:
+    if lane.is_running():
+        raise LaneBusy(
+            f"Lane {lane.lane_id} is mid-run.",
+            fix="Use action=steer or action=follow_up to talk to a running lane, "
+                "or action=wait to block until it settles.",
+            lane=lane.lane_id,
+        )
