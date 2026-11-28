@@ -1,0 +1,86 @@
+# Default deny.
+#
+# This repository publishes the plugin only. Every top-level path is denied
+# first, then the plugin paths are allowed back in. A new top-level path does
+# not reach the remote until someone adds an allow rule here on purpose.
+
+/*
+!/.gitignore
+!/.gitattributes
+!/.github/
+!/.editorconfig
+!/plugin.yaml
+!/pyproject.toml
+!/README.md
+!/LICENSE
+!/CHANGELOG.md
+!/__init__.py
+!/hermes_pi_lane/
+!/tests/
+!/skills/
+!/docs/
+
+# ---- Local design notes: kept out of the remote on purpose ----------------
+/docs/adr/
+/GLOSSARY.md
+/GLOSSARY-MAP.md
+/CONTEXT.md
+/CONTEXT-MAP.md
+/HANDOFF.md
+/AGENTS.md
+/CLAUDE.md
+/docs/agents/
+/probes/
+/PLAN.md
+/NOTES.md
+
+# ---- Agent harness directories -------------------------------------------
+.agents/
+.claude/
+.codex/
+.opencode/
+.cursor/
+.pi/
+.hermes/
+.scratch/
+.venv/
+venv/
+
+# ---- Secrets -------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+auth.json
+credentials.json
+secrets.json
+netrc
+.netrc
+
+# ---- Runtime state and logs ----------------------------------------------
+logs/
+*.log
+*.jsonl
+!tests/fixtures/**/*.jsonl
+
+# ---- Python --------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# ---- Editors and operating systems ---------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
