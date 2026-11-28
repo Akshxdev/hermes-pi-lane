@@ -1,0 +1,545 @@
+"""The two Hermes tools.
+
+``pi_delegate`` is the blocking shape: one task, one answer, one session id
+that survives a timeout. ``pi_lane`` is the live shape: a long-lived pi
+child in RPC mode, kept open across agent turns, with steering and status.
+
+Both handlers return a JSON string. A fault becomes a payload with a
+stable code and a named fix. A traceback never reaches the caller.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from . import capabilities, config
+from .engine import LaneSpec
+from .errors import BadArgument, PiLaneError
+from .store import LaneStore
+
+logger = logging.getLogger(__name__)
+
+_STORE: LaneStore | None = None
+_STORE_LOCK = threading.Lock()
+
+LANE_ACTIONS = ("start", "send", "wait", "status", "logs", "stop", "abort")
+SEND_MODES = ("prompt", "steer", "follow_up")
+THINKING = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+# --------------------------------------------------------------------- helpers
+
+
+def _dumps(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def _clamp(value, low: float, high: float, default: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = default
+    return max(low, min(high, number))
+
+
+def _text_arg(args: dict, name: str, required: bool = False) -> str | None:
+    value = args.get(name)
+    if value is None or value == "":
+        if required:
+            raise BadArgument(
+                f"The {name!r} argument is required.",
+                fix="Pass a non-empty string for this argument.",
+                argument=name,
+            )
+        return None
+    if not isinstance(value, str):
+        raise BadArgument(
+            f"The {name!r} argument must be a string.",
+            fix="Pass a string.",
+            argument=name,
+        )
+    return value
+
+
+def _cwd_arg(args: dict) -> str:
+    raw = args.get("cwd") or os.getcwd()
+    if not isinstance(raw, str):
+        raise BadArgument("cwd must be a string.", fix="Pass a directory path.")
+    cwd = os.path.abspath(os.path.expanduser(raw))
+    if not os.path.isdir(cwd):
+        raise BadArgument(
+            f"The working directory does not exist: {cwd}",
+            fix="Pass an existing directory, or omit cwd to use the current one.",
+            cwd=cwd,
+        )
+    return cwd
+
+
+def _data_dir(ctx) -> str:
+    """Return a profile-scoped directory for the ledger and the logs.
+
+    Hermes 0.23.4 has no ``plugin_data_dir`` on the plugin context, so the
+    location comes from ``HERMES_HOME``. Every Hermes surface sets it: the
+    CLI, the gateway, a cron run and a kanban worker.
+    """
+    getter = getattr(ctx, "plugin_data_dir", None)
+    if callable(getter):
+        for args in ((), ("hermes-pi-lane",)):
+            try:
+                path = getter(*args)
+            except TypeError:
+                continue
+            except Exception:  # a host fault must not stop registration
+                break
+            if path:
+                return str(path)
+    home = os.environ.get("HERMES_HOME")
+    if not home:
+        real_home = os.environ.get("HERMES_REAL_HOME") or os.path.expanduser("~")
+        profile = getattr(ctx, "profile_name", None)
+        if profile and str(profile) != "default":
+            home = os.path.join(real_home, ".hermes", "profiles", str(profile))
+        else:
+            home = os.path.join(real_home, ".hermes")
+    return os.path.join(home, "plugins", "hermes-pi-lane", "data")
+
+
+def _store() -> LaneStore:
+    with _STORE_LOCK:
+        if _STORE is None:
+            raise BadArgument(
+                "The pi lane store is not ready.",
+                fix="This is a plugin fault. Reload the plugin and retry.",
+            )
+        return _STORE
+
+
+def _pi_info(pi_path: str | None) -> tuple[dict, list]:
+    try:
+        info = capabilities.probe(pi_path)
+    except PiLaneError as exc:
+        raise exc
+    return info, list(info.get("warnings") or [])
+
+
+def _spec_from_args(args: dict, *, purpose: str) -> LaneSpec:
+    return LaneSpec(
+        cwd=_cwd_arg(args),
+        session_id=_text_arg(args, "session_id"),
+        model=_text_arg(args, "model"),
+        provider=_text_arg(args, "provider"),
+        thinking=_text_arg(args, "thinking"),
+        tools=_text_arg(args, "tools") or config.DEFAULT_TOOLS,
+        trust=bool(args.get("trust", False)),
+        pi_path=_text_arg(args, "pi_path"),
+        purpose=purpose,
+    )
+
+
+def _error_payload(exc: BaseException) -> dict:
+    if isinstance(exc, PiLaneError):
+        return exc.payload()
+    logger.exception("hermes-pi-lane: unexpected fault")
+    return {
+        "status": "error",
+        "code": "internal_error",
+        "error": f"{type(exc).__name__}: {exc}",
+        "fix": "This is a plugin fault. Report it with the log path from the lane status.",
+    }
+
+
+# ------------------------------------------------------------------ pi_delegate
+
+
+def pi_delegate(args: dict) -> str:
+    try:
+        prompt = _text_arg(args, "prompt", required=True)
+        spec = _spec_from_args(args, purpose="delegate")
+        session_id = spec.session_id or f"pi-{uuid.uuid4().hex[:8]}"
+        spec.session_id = session_id
+        budget = _clamp(
+            args.get("timeout_s"),
+            1.0,
+            config.MAX_DELEGATE_BUDGET_S,
+            config.DEFAULT_DELEGATE_BUDGET_S,
+        )
+        info, warnings = _pi_info(args.get("pi_path"))
+        store = _store()
+        started = time.monotonic()
+        lane = store.start(spec)
+        settled = False
+        aborted = False
+        outcome: dict = {"settled": False, "reason": "error"}
+        try:
+            generation = lane.begin_run()
+            lane.prompt(prompt)
+            outcome = lane.wait_run(generation, budget)
+            settled = bool(outcome.get("settled"))
+            aborted = bool(outcome.get("aborted"))
+            if not settled:
+                # Leave nothing running behind a timed-out call. Abort first so
+                # the session file lands cleanly, then stop the child.
+                try:
+                    lane.abort(timeout=10)
+                except PiLaneError:
+                    pass
+        finally:
+            try:
+                store.stop(lane.lane_id)
+            except PiLaneError:
+                pass
+        elapsed = round(time.monotonic() - started, 1)
+        if settled and aborted:
+            status = "aborted"
+        elif settled:
+            status = "ok"
+        elif outcome.get("dead"):
+            status = "error"
+        else:
+            status = "timeout"
+        payload = {
+            "status": status,
+            "text": outcome.get("text") or "",
+            "session_id": session_id,
+            "tokens": outcome.get("tokens") or {},
+            "tool_calls": outcome.get("tool_calls", 0),
+            "exit_reason": "aborted" if aborted else ("settled" if settled else (outcome.get("reason") or "unknown")),
+            "duration_s": elapsed,
+            "lane_id": lane.lane_id,
+            "log_path": lane.log_path,
+            "pi": {"version": info.get("version"), "tested": info.get("tested")},
+            "warnings": warnings,
+        }
+        if outcome.get("dead") and outcome.get("dead_reason"):
+            payload["error"] = outcome["dead_reason"]
+            payload["fix"] = "Read the lane log, then resume with the same session_id."
+        if status == "timeout":
+            payload["fix"] = (
+                f"The budget of {budget:.0f} s expired. Resume with pi_delegate and "
+                f"session_id={session_id!r}, or start a lane with pi_lane for a long run."
+            )
+        return _dumps(payload)
+    except BaseException as exc:  # noqa: BLE001 - a tool must always answer
+        return _dumps(_error_payload(exc))
+
+
+# ---------------------------------------------------------------------- pi_lane
+
+
+def pi_lane(args: dict) -> str:
+    try:
+        action = _text_arg(args, "action", required=True)
+        action = action.strip().lower()
+        if action not in LANE_ACTIONS:
+            raise BadArgument(
+                f"Unknown action {action!r}.",
+                fix=f"Use one of: {', '.join(LANE_ACTIONS)}.",
+                action=action,
+            )
+        store = _store()
+        if action == "start":
+            return _dumps(_lane_start(args, store))
+        if action == "status":
+            return _dumps(_lane_status(args, store))
+        lane_id = _text_arg(args, "lane_id", required=True)
+        lane = store.get(lane_id)
+        if action == "send":
+            return _dumps(_lane_send(args, lane))
+        if action == "wait":
+            timeout = _clamp(args.get("timeout_s"), 1.0, 300.0, 60.0)
+            outcome = lane.wait_idle(timeout)
+            return _dumps({"status": "ok" if outcome["settled"] else "timeout",
+                           "lane_id": lane.lane_id, **outcome})
+        if action == "logs":
+            limit = int(_clamp(args.get("limit"), 1, config.LOG_TAIL_EVENTS, 20))
+            recent = list(lane.events)[-limit:]
+            return _dumps({
+                "status": "ok",
+                "lane_id": lane.lane_id,
+                "log_path": lane.log_path,
+                "events": recent,
+                "stderr_tail": list(lane.stderr_tail)[-20:],
+                "dialogs_cancelled": list(lane.dialogs)[-10:],
+            })
+        if action == "stop":
+            result = store.stop(lane.lane_id)
+            return _dumps({"status": "ok", "lane_id": lane.lane_id, **result})
+        if action == "abort":
+            data = lane.abort()
+            outcome = lane.wait_idle(10.0)
+            return _dumps({
+                "status": "ok",
+                "lane_id": lane.lane_id,
+                "abort_response": data,
+                "settled": outcome["settled"],
+                "text": outcome["text"],
+                "tool_calls": outcome["tool_calls"],
+            })
+        raise BadArgument(f"Unhandled action {action!r}.", fix="Update the plugin.")
+    except BaseException as exc:  # noqa: BLE001
+        return _dumps(_error_payload(exc))
+
+
+def _lane_start(args: dict, store: LaneStore) -> dict:
+    spec = _spec_from_args(args, purpose="lane")
+    info, warnings = _pi_info(args.get("pi_path"))
+    lane = store.start(spec)
+    snapshot = lane.snapshot()
+    return {
+        "status": "ok",
+        "lane_id": lane.lane_id,
+        "lane": snapshot,
+        "pi": {"version": info.get("version"), "tested": info.get("tested")},
+        "warnings": warnings,
+        "note": "The lane holds an open pi RPC child. Call pi_lane with "
+                "action=send, wait, status, logs, abort or stop.",
+    }
+
+
+def _lane_status(args: dict, store: LaneStore) -> dict:
+    lane_id = _text_arg(args, "lane_id")
+    if lane_id:
+        lane = store.get(lane_id)
+        return {"status": "ok", "lane_id": lane_id, "lane": lane.snapshot()}
+    lanes = store.snapshots()
+    return {
+        "status": "ok",
+        "live": len([lane for lane in lanes if lane["state"] != "dead"]),
+        "limit": config.MAX_LANES,
+        "lanes": lanes,
+        "orphans": store.orphans(),
+    }
+
+
+def _lane_send(args: dict, lane) -> dict:
+    message = _text_arg(args, "message", required=True)
+    mode = (_text_arg(args, "mode") or "prompt").strip().lower()
+    if mode not in SEND_MODES:
+        raise BadArgument(
+            f"Unknown mode {mode!r}.",
+            fix=f"Use one of: {', '.join(SEND_MODES)}.",
+            mode=mode,
+        )
+    wait_s = _clamp(args.get("wait_s"), 0.0, 300.0, 0.0)
+    generation = 0
+    if mode == "prompt":
+        if lane.is_running():
+            raise BadArgument(
+                "The lane is mid-run. A second prompt would be rejected.",
+                fix="Use mode=steer to correct the run, mode=follow_up to queue work "
+                    "after it, or action=wait to block until it settles.",
+                lane=lane.lane_id,
+            )
+        generation = lane.begin_run()
+        data = lane.prompt(message)
+    elif mode == "steer":
+        data = lane.steer(message)
+    else:
+        data = lane.follow_up(message)
+    payload = {
+        "status": "ok",
+        "lane_id": lane.lane_id,
+        "mode": mode,
+        "accepted": True,
+        "disposition": (data or {}).get("disposition"),
+    }
+    if wait_s > 0:
+        outcome = lane.wait_run(generation, wait_s) if mode == "prompt" else lane.wait_idle(wait_s)
+        payload["waited"] = True
+        payload["result"] = outcome
+        if not outcome.get("settled"):
+            payload["status"] = "timeout"
+            payload["fix"] = "Call pi_lane action=wait with a longer timeout, or action=status."
+    else:
+        payload["waited"] = False
+        payload["note"] = (
+            "The message is accepted, not finished. Call action=wait or action=status."
+        )
+    return payload
+
+
+# ------------------------------------------------------------------ registration
+
+
+DELEGATE_SCHEMA = {
+    "name": "pi_delegate",
+    "description": (
+        "Run one coding task with the pi agent and return its final text. Synchronous. "
+        "Starts a fresh pi session, or continues a named one when session_id is given, "
+        "and blocks until pi settles or the budget expires. The session id comes back on "
+        "every path, including a timeout, so the work can be resumed. Use pi_lane "
+        "instead when you need a long-lived child, live status, or mid-run steering."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "prompt": {
+                "type": "string",
+                "description": "The task for pi. Include the file paths it needs, because "
+                               "RPC and print modes reject @file arguments.",
+            },
+            "cwd": {
+                "type": "string",
+                "description": "Working directory for the run. Defaults to the current directory.",
+            },
+            "session_id": {
+                "type": "string",
+                "description": "Name of an existing pi session to continue. Omit to make a new "
+                               "one. A new id is generated and returned when it is omitted.",
+            },
+            "model": {
+                "type": "string",
+                "description": "pi model pattern. Accepts provider/id and a :thinking suffix.",
+            },
+            "provider": {
+                "type": "string",
+                "description": "Provider to search for the model.",
+            },
+            "thinking": {
+                "type": "string",
+                "enum": list(THINKING),
+                "description": "Thinking level for the run.",
+            },
+            "tools": {
+                "type": "string",
+                "description": "Comma-separated tool allowlist. Plain names replace the whole "
+                               f"selection. Default {config.DEFAULT_TOOLS}.",
+            },
+            "trust": {
+                "type": "boolean",
+                "description": "Trust project-local pi files for this run. Default false "
+                               "passes --no-approve.",
+            },
+            "timeout_s": {
+                "type": "number",
+                "description": f"Budget in seconds. Default {config.DEFAULT_DELEGATE_BUDGET_S:.0f}, "
+                               f"maximum {config.MAX_DELEGATE_BUDGET_S:.0f}.",
+            },
+        },
+        "required": ["prompt"],
+        "additionalProperties": False,
+    },
+}
+
+
+LANE_SCHEMA = {
+    "name": "pi_lane",
+    "description": (
+        "Control a long-lived pi child that speaks the pi RPC protocol over a persistent "
+        "subprocess. One action per call: start, send, wait, status, logs, stop, abort. "
+        "A lane keeps stdin and stdout open, so it holds a session across agent turns and "
+        "you can steer or follow up while it runs. Use pi_delegate for a single blocking task."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": list(LANE_ACTIONS),
+                "description": "start a lane, send a message, wait for the run, read status, "
+                               "read logs, stop the child, or abort the current run.",
+            },
+            "lane_id": {
+                "type": "string",
+                "description": "Target lane. Required for every action except start and status.",
+            },
+            "message": {
+                "type": "string",
+                "description": "Text for action=send.",
+            },
+            "mode": {
+                "type": "string",
+                "enum": list(SEND_MODES),
+                "description": "prompt starts a run, steer corrects a run after its tool calls, "
+                               "follow_up queues work for after the agent stops.",
+            },
+            "wait_s": {
+                "type": "number",
+                "description": "Seconds to block inside action=send. Zero returns at once. "
+                               "Maximum 300.",
+            },
+            "timeout_s": {
+                "type": "number",
+                "description": "Seconds to block inside action=wait. Maximum 300.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "How many recent events action=logs returns. Maximum 50.",
+            },
+            "cwd": {
+                "type": "string",
+                "description": "Working directory for a new lane.",
+            },
+            "session_id": {
+                "type": "string",
+                "description": "Named pi session for a new lane. Omit for an ephemeral session.",
+            },
+            "model": {"type": "string", "description": "pi model pattern for a new lane."},
+            "provider": {"type": "string", "description": "Provider for a new lane."},
+            "thinking": {
+                "type": "string",
+                "enum": list(THINKING),
+                "description": "Thinking level for a new lane.",
+            },
+            "tools": {
+                "type": "string",
+                "description": "Comma-separated tool allowlist for a new lane.",
+            },
+            "trust": {
+                "type": "boolean",
+                "description": "Trust project-local pi files for a new lane. Default false.",
+            },
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+}
+
+
+def register_tools(ctx) -> None:
+    global _STORE
+    data_dir = _data_dir(ctx)
+    with _STORE_LOCK:
+        _STORE = LaneStore(data_dir)
+    ctx.register_tool(
+        name="pi_delegate",
+        toolset="pi",
+        schema=DELEGATE_SCHEMA,
+        handler=pi_delegate,
+        description=DELEGATE_SCHEMA["description"],
+        emoji="\U0001f9f1",
+    )
+    ctx.register_tool(
+        name="pi_lane",
+        toolset="pi",
+        schema=LANE_SCHEMA,
+        handler=pi_lane,
+        description=LANE_SCHEMA["description"],
+        emoji="\U0001f517",
+    )
+    unload = getattr(ctx, "on_unload", None)
+    if callable(unload):
+        def _shutdown() -> None:
+            with _STORE_LOCK:
+                store = _STORE
+            if store is not None:
+                store.stop_all()
+
+        unload(_shutdown)
+    skill = Path(__file__).resolve().parent.parent / "skills" / "pi-lane" / "SKILL.md"
+    register_skill = getattr(ctx, "register_skill", None)
+    if callable(register_skill) and skill.is_file():
+        try:
+            register_skill(
+                name="pi-lane",
+                path=str(skill),
+                description="Delegate coding to pi: one-shot, resumable, live RPC lane.",
+            )
+        except Exception as exc:  # a skill fault must not take the tools down
+            logger.warning("hermes-pi-lane: could not register the bundled skill (%s)", exc)

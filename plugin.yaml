@@ -1,0 +1,17 @@
+name: hermes-pi-lane
+label: Hermes pi Lane
+kind: standalone
+version: 0.1.0
+author: Akshxdev
+homepage: https://github.com/Akshxdev/hermes-pi-lane
+description: >
+  Runs the pi coding agent as a delegated worker under Hermes.
+  Two tools. pi_delegate makes a one-shot or resumable call and returns
+  the result. pi_lane keeps one pi child alive in RPC mode over a
+  long-lived subprocess, so a run can be steered, followed up, aborted
+  or stopped mid-turn.
+requires_hermes: ">=0.22.0"
+provides_tools:
+  - pi_delegate
+  - pi_lane
+provides_hooks: []
