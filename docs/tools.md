@@ -21,9 +21,24 @@ One task, one answer. The call blocks until pi settles or the budget expires.
 | `provider` | string | pi default | Provider to search for the model. |
 | `thinking` | enum | pi default | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `tools` | string | `read,bash,edit,write` | Tool allowlist. Plain names replace the whole selection. |
-| `trust` | boolean | `false` | `true` passes `--approve`, `false` passes `--no-approve`. |
+| `trust` | — | — | Removed. Project trust is an operator setting, not a tool argument. |
 | `timeout_s` | number | 240 | Budget. Clamped to 1 to 360. |
-| `pi_path` | string | `PATH` | Path to the pi executable. |
+| `pi_path` | — | — | Removed. Set `HERMES_PI_LANE_PI` instead. |
+
+### Operator settings
+
+Two settings belong to the person who installs the plugin, not to the model.
+Set them in the environment that runs Hermes.
+
+| Variable | Effect |
+| :--- | :--- |
+| `HERMES_PI_LANE_PI` | Absolute path to the pi binary. Use it when pi is not on `PATH`. |
+| `HERMES_PI_LANE_TRUST` | `1` passes `--approve` and lets pi load project-local config and extensions. Default is `--no-approve`. |
+
+`pi_path` and `trust` are not tool arguments. A tool call that names them is
+refused, because the agent's context can contain text from the repository under
+review, and that text must not decide which binary runs or which project code
+loads.
 
 ### Result
 
@@ -79,8 +94,8 @@ A `send` result carries the same run fields as a delegate result.
 | `session_id` | string | `start` | Named session, or an ephemeral one. |
 | `model`, `provider`, `thinking` | string | `start` | Model selection. |
 | `tools` | string | `start` | Tool allowlist. |
-| `trust` | boolean | `start` | Project trust for this run. |
-| `pi_path` | string | `start` | Path to the pi executable. |
+| `trust` | — | `start` | Removed. Project trust is an operator setting. |
+| `pi_path` | — | `start` | Removed. Set `HERMES_PI_LANE_PI` instead. |
 
 ### Sending rules
 

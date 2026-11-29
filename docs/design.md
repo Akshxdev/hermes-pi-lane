@@ -94,7 +94,7 @@ did, and an ignored dialog would hang the lane.
 
 ## Safety defaults
 
-- `--no-approve` unless the caller asks for trust in that call.
+- `--no-approve` unless the operator enabled trust for the host.
 - `tools` defaults to `read,bash,edit,write`.
 - The plugin never reads `~/.pi/agent/auth.json`.
 - Errors carry a code and a fix, never a traceback.

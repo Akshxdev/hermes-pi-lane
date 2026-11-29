@@ -5,7 +5,7 @@
 <h1 align="center">hermes-pi-lane ☤</h1>
 
 <p align="center">
-  <a href="https://github.com/Akshxdev/hermes-pi-lane/releases"><img src="https://img.shields.io/badge/version-0.1.0-FFC531?style=for-the-badge" alt="Version 0.1.0"></a>
+  <a href="../../releases"><img src="https://img.shields.io/badge/version-0.1.0-FFC531?style=for-the-badge" alt="Version 0.1.0"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/pi-0.85.1%20to%201.7.0-A8542E?style=for-the-badge" alt="Tested with pi 0.85.1 to 1.7.0"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/hermes-%E2%89%A50.22.0-8B7A5A?style=for-the-badge" alt="Hermes 0.22.0 or later"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3D1E0D?style=for-the-badge" alt="MIT license"></a>
@@ -79,7 +79,7 @@ the current one. The same session also gains the `pi-lane` skill.
 Make sure that these items are ready before you start:
 
 - Hermes 0.22.0 or later.
-- `pi` on `PATH`, or a path in the `pi_path` argument.
+- `pi` on `PATH`, or `HERMES_PI_LANE_PI` set to its absolute path.
 - A pi provider with valid credentials.
 - Python 3.10 or later. The plugin needs no third-party Python package.
 
@@ -141,7 +141,7 @@ Read [`docs/design.md`](docs/design.md) if you want the details.
 If you change the code, run these commands:
 
 ```bash
-python -m pytest -q                    # 40 tests, no model call
+python -m pytest -q                    # 73 tests, no model call
 hermes plugins validate .              # manifest and safety checks
 hermes plugins doctor .                # import and registration
 ```

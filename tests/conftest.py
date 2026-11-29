@@ -77,10 +77,15 @@ def tools_module():
 
 
 @pytest.fixture
-def fake_pi(tmp_path):
-    """Return the path to an executable fake pi."""
+def fake_pi(tmp_path, monkeypatch):
+    """Return the path to an executable fake pi.
+
+    Sets the operator setting, because pi_path is no longer a tool argument:
+    the model may only repeat the binary the operator already chose.
+    """
     source = ROOT / "tests" / "fake_pi.py"
     target = tmp_path / "pi"
     target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
     target.chmod(0o755)
+    monkeypatch.setenv("HERMES_PI_LANE_PI", str(target))
     return str(target)

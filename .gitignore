@@ -20,6 +20,8 @@
 !/tests/
 !/skills/
 !/docs/
+!/SECURITY.md
+!/CONTRIBUTING.md
 
 # ---- Local design notes: kept out of the remote on purpose ----------------
 /docs/adr/

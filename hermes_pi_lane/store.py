@@ -20,6 +20,32 @@ from .engine import Lane, LaneSpec, _kill_tree, new_lane_id, pid_is_alive
 from .errors import LaneLimitReached, LaneNotFound, SessionLocked
 
 
+def _looks_like_pi(pid: int) -> bool:
+    """True only when the process at this pid still runs a pi binary.
+
+    The ledger outlives a reboot, so a recorded pid can belong to an unrelated
+    process by the time someone stops the orphan. Never signal on a guess.
+    """
+    if os.name == "nt":
+        return False  # cannot verify the image name here; refuse to kill
+    # cmdline is briefly empty between fork and exec, so retry before refusing.
+    for _ in range(10):
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return False
+        if raw:
+            first = raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+            return os.path.basename(first).lower() in (
+                "pi",
+                "pi.exe",
+                "pi.cmd",
+                "pi.bat",
+            )
+        time.sleep(0.1)
+    return False
+
+
 class LaneStore:
     def __init__(self, data_dir: str | os.PathLike):
         self.data_dir = Path(data_dir)
@@ -75,12 +101,24 @@ class LaneStore:
                 },
                 "orphans": dict(self._orphans),
             }
-            self.data_dir.mkdir(parents=True, exist_ok=True)
+            self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(self.data_dir, 0o700)
+            except OSError:
+                pass
             tmp = self.ledger_path.with_name(
                 f".{self.ledger_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             )
             try:
-                tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                # 0600 and fsync: the ledger holds absolute paths and the ids
+                # needed to resume a session, and it should survive a crash.
+                descriptor = os.open(
+                    tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                )
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(payload, indent=2))
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 os.replace(tmp, self.ledger_path)
             except OSError:
                 try:
@@ -211,21 +249,49 @@ class LaneStore:
             if lane_id not in self._lanes and lane_id in self._orphans:
                 # An orphan is a lane from an older run. The only useful
                 # action is to end its process and forget it.
-                entry = self._orphans.pop(lane_id)
+                entry = self._orphans.get(lane_id) or {}
                 pid = entry.get("pid")
                 killed = False
                 if isinstance(pid, int) and pid_is_alive(pid):
+                    if not _looks_like_pi(pid):
+                        # Keep the entry: the real child may still exist under
+                        # another pid, and the operator should see it.
+                        self._persist()
+                        return {
+                            "stopped": False,
+                            "orphan": True,
+                            "killed": False,
+                            "pid": pid,
+                            "note": "That pid is not a pi process any more. Left alone.",
+                        }
+                    try:
+                        same_group = os.getpgid(pid) == os.getpgrp()
+                    except (AttributeError, OSError):
+                        same_group = False
+                    if same_group:
+                        self._persist()
+                        return {
+                            "stopped": False,
+                            "orphan": True,
+                            "killed": False,
+                            "pid": pid,
+                            "note": "That pid shares this process group. Refusing to signal it.",
+                        }
+                    self._orphans.pop(lane_id, None)
                     _kill_tree(pid, 9)
                     killed = True
+                else:
+                    self._orphans.pop(lane_id, None)
                 self._persist()
                 return {"stopped": True, "orphan": True, "killed": killed, "pid": pid}
         lane = self.get(lane_id)
         result = lane.stop(grace)
         with self._lock:
-            self._lanes.pop(lane_id, None)
-            for key, holder in list(self._sessions.items()):
-                if holder == lane_id:
-                    self._sessions.pop(key, None)
+            if result.get("stopped"):
+                self._lanes.pop(lane_id, None)
+                for key, holder in list(self._sessions.items()):
+                    if holder == lane_id:
+                        self._sessions.pop(key, None)
         self._persist()
         return result
 
