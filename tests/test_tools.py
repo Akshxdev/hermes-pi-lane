@@ -414,6 +414,14 @@ def test_a_handled_prompt_does_not_wedge_the_lane(
     assert status["lane"]["state"] == "idle", "a handled prompt must release the lane"
 
 
+def test_a_provider_without_a_model_is_refused(tools_module, tmp_path, fake_pi):
+    with pytest.raises(Exception) as caught:
+        tools_module._spec_from_args(
+            {"cwd": str(tmp_path), "provider": "some-provider"}, purpose="delegate"
+        )
+    assert getattr(caught.value, "code", "") == "bad_argument"
+
+
 def test_the_version_is_the_same_in_every_file(pkg, root):
     manifest = (root / "plugin.yaml").read_text(encoding="utf-8")
     match = __import__("re").search(r"^version:\s*(\S+)", manifest, __import__("re").M)
