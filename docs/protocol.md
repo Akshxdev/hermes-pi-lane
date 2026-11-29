@@ -88,5 +88,5 @@ settles, so it pays one process start and nothing else.
 
 ## Version drift
 
-The tested range is pi 0.85.1 to 1.7.0. The protocol did not change across that
-range. A version outside it gets a warning, not a refusal.
+The plugin is tested against pi 1.7.0. A different version gets a warning, not a
+refusal. The protocol is stable across every version tested so far.

@@ -17,7 +17,7 @@ First version.
 - One writer per `(working directory, session id)`.
 - Lane logs are owner-only, and common token shapes are redacted before a record
   reaches the disk.
-- Tested against pi 0.85.1 to 1.7.0 and Hermes 0.23.4.
+- Tested against pi 1.7.0 and Hermes 0.23.4.
 
 ### Fixed after an external audit
 

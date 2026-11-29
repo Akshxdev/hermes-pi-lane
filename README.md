@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="../../releases"><img src="https://img.shields.io/badge/version-0.1.0-FFC531?style=for-the-badge" alt="Version 0.1.0"></a>
-  <a href="#requirements"><img src="https://img.shields.io/badge/pi-0.85.1%20to%201.7.0-A8542E?style=for-the-badge" alt="Tested with pi 0.85.1 to 1.7.0"></a>
+  <a href="#requirements"><img src="https://img.shields.io/badge/pi-1.7.0-A8542E?style=for-the-badge" alt="Tested with pi 1.7.0"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/hermes-%E2%89%A50.22.0-8B7A5A?style=for-the-badge" alt="Hermes 0.22.0 or later"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3D1E0D?style=for-the-badge" alt="MIT license"></a>
 </p>
@@ -92,14 +92,14 @@ Make sure that the provider answers:
 pi auth check --provider <name> --json
 ```
 
-### Tested range
+### Version
 
 | Component | Tested |
 | :--- | :--- |
-| pi | 0.85.1 to 1.7.0 |
+| pi | 1.7.0 |
 | Hermes | 0.23.4 |
 
-A version outside this range gives a warning. It does not stop the install.
+A different version gives a warning. It does not stop the install.
 
 ## How it works
 
