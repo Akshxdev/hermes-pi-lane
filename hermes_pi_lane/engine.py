@@ -48,6 +48,14 @@ DIALOG_METHODS = ("select", "confirm", "input", "editor")
 # patterns catch the common token shapes before the record reaches disk. The
 # match is deliberately narrow: a false positive costs one redacted string in a
 # debug log, and a false negative costs a leaked credential.
+
+# A private key block can span many lines inside one JSON string. A lazy dot
+# regex is quadratic: a body that never closes makes the engine retry the scan
+# at every BEGIN marker, so an 8 MiB line of markers holds the reader thread
+# for hours and the lane stops draining. Two searches per block stay linear.
+_PEM_HEAD = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_PEM_END = re.compile(rb"-----END [A-Z ]*PRIVATE KEY-----")
+
 _SECRET_PATTERNS = (
     (re.compile(rb"sk-[A-Za-z0-9_\-]{16,}"), b"[redacted]"),
     (re.compile(rb"ghp_[A-Za-z0-9]{20,}"), b"[redacted]"),
@@ -61,44 +69,50 @@ _SECRET_PATTERNS = (
     (re.compile(rb"hf_[A-Za-z0-9]{20,}"), b"[redacted]"),
     (re.compile(rb"gh[usr]_[A-Za-z0-9]{20,}"), b"[redacted]"),
     (re.compile(rb"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), b"[redacted]"),
-    # An env dump or a dotenv line: AWS_SECRET_ACCESS_KEY=..., OPENAI_API_KEY=...
+    # An env dump or a dotenv line: AWS_SECRET_ACCESS_KEY=..., OPENAI_API_KEY="..."
     (
         re.compile(
             rb"(?i)\b[A-Z0-9_]*(?:API_?KEY|ACCESS_KEY|PRIVATE_KEY|SECRET|TOKEN|PASSWORD|CREDENTIALS?)"
-            rb"\s*=\s*[^\s\"']{6,}"
+            rb"\s*=\s*(?:\"[^\"]{6,}\"|'[^']{6,}'|[^\s\"']{6,})"
         ),
         b"[redacted]",
     ),
-    # Credentials in a URL: postgres://user:pass@host
-    (re.compile(rb"([a-z][a-z0-9+.\-]*://[^/\s:@]+:)[^/\s@]+(@)"), rb"\1[redacted]\2"),
-    # A private key block, which can span many lines inside one JSON string.
-    (
-        re.compile(
-            rb"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-            re.S,
-        ),
-        b"[redacted]",
-    ),
+    # Credentials in a URL: postgres://user:***@host, and the password-only form.
+    (re.compile(rb"(?i)([a-z][a-z0-9+.\-]*://[^/\s:@]*:)[^/\s@]+(@)"), rb"\1[redacted]\2"),
     (re.compile(rb"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]{16,}"), rb"\1[redacted]"),
     (
+        # A JSON or RPC field. The key can carry a prefix (AWS_SECRET_ACCESS_KEY)
+        # and a hyphen (x-api-key), and the value can be any string.
         re.compile(
-            rb'(?i)("(?:api_?key|token|secret|password|authorization)"\s*:\s*")[^"]{8,}(")'
-        ),
-        rb"\1[redacted]\2",
-    ),
-    (
-        # OAuth responses use names like access_token and client_secret; the
-        # narrow rule above missed every one of them.
-        re.compile(
-            rb'(?i)("[A-Za-z0-9_\-]*(?:api_?key|token|secret|password|authorization)"\s*:\s*")[^"]{8,}(")'
+            rb'(?i)("[A-Za-z0-9_\-]*(?:api[_-]?key|access[_-]?key|private[_-]?key|token'
+            rb'|secret|passw(?:or)?d|authorization|credentials?)"\s*:\s*")[^"]{8,}(")'
         ),
         rb"\1[redacted]\2",
     ),
 )
 
 
+def _redact_pem(data: bytes) -> bytes:
+    """Replace every private key block in one linear pass."""
+    out = bytearray()
+    pos = 0
+    while True:
+        head = _PEM_HEAD.search(data, pos)
+        if head is None:
+            break
+        out += data[pos : head.start()]
+        out += b"[redacted]"
+        end = _PEM_END.search(data, head.end())
+        # An unterminated block runs to the end of the record. A lost tail is
+        # better than a leaked key.
+        pos = end.end() if end is not None else len(data)
+    out += data[pos:]
+    return bytes(out)
+
+
 def redact(data: bytes) -> bytes:
     """Replace the common credential shapes in one log line."""
+    data = _redact_pem(data)
     for pattern, replacement in _SECRET_PATTERNS:
         data = pattern.sub(replacement, data)
     return data
@@ -690,6 +704,11 @@ class Lane:
         with self._cond:
             if kind == "agent_start":
                 self.run_gen += 1
+                # The run starts here, so the per-run deltas are measured from
+                # here. A follow-up queued mid-run then reports its own run,
+                # not the tail of the one before it.
+                self._base_tokens = dict(self.tokens)
+                self._base_tool_calls = self.tool_calls
                 self._text_parts = []
                 self._text_chars = 0
                 self._last_text = ""
@@ -839,7 +858,19 @@ class Lane:
         return self.command({"type": "steer", "message": message}, timeout)
 
     def follow_up(self, message: str, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
-        return self.command({"type": "follow_up", "message": message}, timeout)
+        # Same reservation as prompt. Until agent_start arrives the queued run
+        # does not exist, and a wait that lands in that gap would read the lane
+        # as idle and return the previous answer.
+        with self._cond:
+            self._pending_runs += 1
+            self._cond.notify_all()
+        try:
+            return self.command({"type": "follow_up", "message": message}, timeout)
+        except BaseException:
+            with self._cond:
+                self._pending_runs = max(0, self._pending_runs - 1)
+                self._cond.notify_all()
+            raise
 
     def abort(self, timeout: float = config.ABORT_TIMEOUT_S) -> dict:
         return self.command({"type": "abort"}, timeout)
@@ -911,6 +942,16 @@ class Lane:
                     return self._settle_result(False, "timeout")
                 self._cond.wait(min(remaining, 1.0))
             return self._settle_result(True, None)
+
+    def settle_result(self, settled: bool = True, reason: str | None = None) -> dict:
+        """The settle payload for a run that will never start.
+
+        A prompt consumed by an extension is answered without a run, so no
+        agent_settled arrives. The caller needs a result shape it can return
+        without waiting for one.
+        """
+        with self._cond:
+            return self._settle_result(settled, reason)
 
     # -------------------------------------------------------------- lifecycle
 
@@ -1063,7 +1104,11 @@ class Lane:
         result = {"stopped": not alive, "exit_code": code, "forced": forced}
         if alive:
             # Every signal was ignored or refused. Saying "stopped" here would
-            # let the store drop the only handle to a live child.
+            # let the store drop the only handle to a live child. Marking the
+            # lane dead is what releases its slot and its session key; without
+            # it the husk keeps counting against the limit and holds a session
+            # that can never be resumed.
+            self._mark_dead("the child is still alive after every signal")
             result["alive"] = True
             result["pid"] = self.pid
             result["note"] = "The child is still alive after every signal."

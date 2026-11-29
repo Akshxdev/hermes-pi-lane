@@ -153,10 +153,12 @@ def test_stop_does_not_kill_a_recycled_pid(store_module, tmp_path):
         store = store_module.LaneStore(data)
         assert len(store.orphans()) == 1
         result = store.stop("pi-old")
-        assert result["stopped"] is False
         assert result["killed"] is False
+        assert result["stopped"] is False
         assert child.poll() is None, "an unrelated process must survive"
-        assert len(store.orphans()) == 1, "the entry stays visible"
+        # Keeping the entry would refuse the session for the rest of the
+        # uptime, and no tool action could ever clear it.
+        assert store.orphans() == [], "a cleared orphan must stop holding the session"
     finally:
         if child.poll() is None:
             child.kill()
@@ -199,6 +201,87 @@ def test_stop_kills_an_orphan_that_is_still_pi(store_module, tmp_path):
         assert result["killed"] is True
         assert store.orphans() == []
         child.wait(timeout=5)
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def _write_ledger(data, orphans: dict) -> None:
+    (data / "lanes.json").write_text(
+        json.dumps({"version": 1, "lanes": {}, "orphans": orphans}),
+        encoding="utf-8",
+    )
+
+
+def test_a_recycled_pid_does_not_lock_the_session(
+    store_module, engine, fake_pi, tmp_path
+):
+    """A pid that now belongs to another process holds no session.
+
+    The ledger outlives a reboot. Without a start-time check, a reused pid
+    refused the session until the next restart, and no tool action cleared it.
+    """
+    data = tmp_path / "data"
+    data.mkdir(parents=True)
+    child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    real_start = store_module._pid_start_time(child.pid)
+    try:
+        _write_ledger(
+            data,
+            {
+                "pi-old": {
+                    "lane_id": "pi-old",
+                    "pid": child.pid,
+                    "cwd": str(tmp_path),
+                    "session_id": "busy",
+                    "pid_start": (real_start or 0) + 1,
+                }
+            },
+        )
+        store = store_module.LaneStore(data)
+        try:
+            lane = store.start(
+                engine.LaneSpec(cwd=str(tmp_path), pi_path=fake_pi, session_id="busy")
+            )
+        finally:
+            store.stop_all()
+        assert lane.snapshot()["session_id"] == "busy"
+        assert child.poll() is None, "the recycled pid must not be signalled"
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def test_a_live_orphan_still_locks_the_session(store_module, engine, fake_pi, tmp_path):
+    """The guard must still refuse a session that a real pi child holds."""
+    data = tmp_path / "data"
+    data.mkdir(parents=True)
+    child = subprocess.Popen(
+        ["bash", "-c", "exec -a pi sleep 30"], start_new_session=True
+    )
+    try:
+        _wait_for_exec(child.pid)
+        _write_ledger(
+            data,
+            {
+                "pi-old": {
+                    "lane_id": "pi-old",
+                    "pid": child.pid,
+                    "cwd": str(tmp_path),
+                    "session_id": "busy",
+                    "pid_start": store_module._pid_start_time(child.pid),
+                }
+            },
+        )
+        store = store_module.LaneStore(data)
+        try:
+            store.start(
+                engine.LaneSpec(cwd=str(tmp_path), pi_path=fake_pi, session_id="busy")
+            )
+        except Exception as caught:
+            assert getattr(caught, "code", "") == "session_locked"
+        else:
+            raise AssertionError("a live orphan must still hold the session")
     finally:
         if child.poll() is None:
             child.kill()
