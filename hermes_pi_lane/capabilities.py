@@ -48,7 +48,9 @@ def find_pi(explicit: str | None = None) -> str:
                     fix=f"Run `chmod +x {candidate}` and retry.",
                     path=candidate,
                 )
-            return candidate
+            # Resolve once. A relative path is checked here but executed with
+            # the lane's cwd, which may be a different file.
+            return os.path.realpath(candidate)
         resolved = shutil.which(candidate)
         if resolved:
             return resolved

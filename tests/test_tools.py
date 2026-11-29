@@ -37,10 +37,17 @@ def ctx(tools_module, tmp_path):
         callback()
 
 
+def test_data_dir_sits_outside_the_install_tree(tools_module, monkeypatch, tmp_path):
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("HERMES_REAL_HOME", str(tmp_path))
+    path = tools_module._data_dir(object())
+    assert path == str(tmp_path / ".hermes" / "plugin-data" / "hermes-pi-lane")
+
+
 def test_data_dir_follows_the_profile(tools_module, monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profile-home"))
-    assert tools_module._data_dir(object()).endswith("plugins/hermes-pi-lane/data")
-    assert str(tmp_path / "profile-home") in tools_module._data_dir(object())
+    path = tools_module._data_dir(object())
+    assert path == str(tmp_path / "profile-home" / "plugin-data" / "hermes-pi-lane")
 
 
 def test_both_schemas_declare_pi_path(ctx):
@@ -214,3 +221,58 @@ def test_an_unknown_thinking_level_is_refused(tools_module, tmp_path):
             {"cwd": str(tmp_path), "thinking": "turbo"}, purpose="delegate"
         )
     assert getattr(caught.value, "code", "") == "bad_argument"
+
+
+def test_a_session_id_with_a_slash_is_refused(tools_module, tmp_path):
+    with pytest.raises(Exception) as caught:
+        tools_module._spec_from_args(
+            {"cwd": str(tmp_path), "session_id": "x/../../etc"}, purpose="delegate"
+        )
+    assert getattr(caught.value, "code", "") == "bad_argument"
+
+
+def test_pi_path_must_point_at_a_pi_binary(tools_module, tmp_path):
+    with pytest.raises(Exception) as caught:
+        tools_module._spec_from_args(
+            {"cwd": str(tmp_path), "pi_path": "/bin/sh"}, purpose="delegate"
+        )
+    assert getattr(caught.value, "code", "") == "bad_argument"
+
+
+def test_a_provider_error_is_not_reported_as_ok(
+    ctx, tools_module, fake_pi, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "provider_error")
+    out = json.loads(
+        tools_module.pi_delegate({"prompt": "go", "cwd": str(tmp_path), "pi_path": fake_pi})
+    )
+    assert out["status"] == "error", "a 401 must not read as success"
+    assert out["code"] == "provider_error"
+    assert "401" in out["error"]
+
+
+def test_a_handled_prompt_does_not_burn_the_budget(
+    ctx, tools_module, fake_pi, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "handled")
+    started = time.monotonic()
+    out = json.loads(
+        tools_module.pi_delegate(
+            {"prompt": "go", "cwd": str(tmp_path), "pi_path": fake_pi, "timeout_s": 30}
+        )
+    )
+    assert out["status"] == "ok"
+    assert out["disposition"] == "handled"
+    assert time.monotonic() - started < 10, "a handled prompt must not wait out the budget"
+
+
+def test_the_version_is_the_same_in_every_file(pkg, root):
+    manifest = (root / "plugin.yaml").read_text(encoding="utf-8")
+    match = __import__("re").search(r"^version:\s*(\S+)", manifest, __import__("re").M)
+    assert match, "plugin.yaml has no version"
+    version = match.group(1)
+    assert pkg.hermes_pi_lane.__version__ == version
+    skill = (root / "skills" / "pi-lane" / "SKILL.md").read_text(encoding="utf-8")
+    assert f"version: {version}" in skill
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## {version}" in changelog

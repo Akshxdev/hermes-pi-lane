@@ -75,7 +75,7 @@ Rules:
 | `pi_not_runnable` | pi exists and cannot print a version. | Run `pi --version` by hand. |
 | `command_timeout` | pi did not answer a command. | Read `action="logs"`. Then `action="abort"`. |
 | `command_rejected` | pi refused the command. | Read `error`. Check `pi --help`. |
-| `lane_busy` | A run is in flight. | Use `steer`, or `wait`. |
+| `bad_argument` | A run is in flight, or an argument failed. | Read `fix`. Use `steer` or `wait`. |
 | `lane_dead` | The child exited. | Read the log. Start a new lane. |
 | `session_locked` | Another lane owns this session file. | Use that lane, or a new session id. |
 | `lane_limit_reached` | Four lanes are open. | Stop one. |

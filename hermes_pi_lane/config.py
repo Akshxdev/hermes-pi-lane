@@ -28,6 +28,11 @@ TERM_GRACE_S = 3.0
 MAX_RETURN_CHARS = 20_000
 EVENT_RING = 500
 LOG_TAIL_EVENTS = 50
+# Bound what a child can make the host keep: a single stderr line, the
+# buffered fallback text, and one lane log.
+STDERR_LINE_CHARS = 400
+MAX_BUFFERED_TEXT_CHARS = 400_000
+MAX_LOG_BYTES = 64 * 1024 * 1024
 
 # Live lane limit.
 MAX_LANES = 4
