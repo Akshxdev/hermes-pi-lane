@@ -17,6 +17,10 @@ Use the two tools that this plugin registers. Do not drive `pi` through
 `terminal`. The shell cannot match a response to a command, cannot wait for
 `agent_settled`, and cannot steer a run.
 
+A person can also type `/pi <task>` to run one task directly. `/pi` with no
+task prints the help and the live lanes. Do not call the command yourself: it
+is the human's way in, and the tools are your way in.
+
 ## Pick the shape
 
 | Situation | Tool |

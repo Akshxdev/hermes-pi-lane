@@ -694,6 +694,50 @@ LANE_SCHEMA = {
 }
 
 
+def _run_command(raw_args: str, store: LaneStore, default_cwd: str | None) -> str:
+    """Handle ``/pi <task>`` and ``/pi``.
+
+    The command exists so a person can start pi deliberately, without waiting
+    for the model to choose a tool. It runs one task and returns the text.
+    """
+    text = (raw_args or "").strip()
+    if not text:
+        lanes = [lane for lane in store.snapshots() if lane["state"] != "dead"]
+        lines = [
+            "Run the pi coding agent.",
+            "",
+            "  /pi <task>   run one task to completion",
+            "",
+            "Ask in your own words and Hermes picks the tool for you.",
+            "A live lane is for a run you must correct while it works.",
+        ]
+        if lanes:
+            lines += ["", f"Live lanes ({len(lanes)} of {config.MAX_LANES}):"]
+            for lane in lanes:
+                lines.append(f"  {lane['lane_id']}  {lane['state']}  {lane.get('cwd')}")
+        return "\n".join(lines)
+    try:
+        payload = json.loads(pi_delegate({"prompt": text}, store=store, default_cwd=default_cwd))
+    except Exception as exc:  # the command must never raise into the chat loop
+        return f"pi: fault — {exc}"
+    ok = payload.get("status") == "ok"
+    if ok:
+        head = f"pi: ok in {payload.get('duration_s')} s"
+    else:
+        detail = payload.get("error") or payload.get("status") or "error"
+        head = f"pi: {payload.get('status') or 'error'} — {detail}"
+    parts = [head]
+    body = (payload.get("text") or "").strip()
+    if body:
+        parts += ["", body[: config.MAX_RETURN_CHARS]]
+    session_id = payload.get("session_id")
+    if session_id:
+        parts += ["", f"session: {session_id}"]
+    if not ok and payload.get("fix"):
+        parts += ["", f"fix: {payload['fix']}"]
+    return "\n".join(parts)
+
+
 def register_tools(ctx) -> None:
     global _STORE, _STORE_KEY
     data_dir = _data_dir(ctx)
@@ -751,6 +795,23 @@ def register_tools(ctx) -> None:
             store.stop_all()
 
         unload(_shutdown)
+    # /pi is the deliberate way in. Without it, a person must ask in words and
+    # wait for the model to choose a tool.
+    register_command = getattr(ctx, "register_command", None)
+    if callable(register_command):
+        def pi_command(raw_args: str = "") -> str:
+            return _run_command(raw_args, store, default_cwd)
+
+        try:
+            register_command(
+                name="pi",
+                handler=pi_command,
+                description="Run the pi coding agent on one task.",
+                args_hint="<task>",
+                argument_mode="text",
+            )
+        except Exception as exc:  # a command fault must not take the tools down
+            logger.warning("hermes-pi-lane: could not register the /pi command (%s)", exc)
     skill = Path(__file__).resolve().parent.parent / "skills" / "pi-lane" / "SKILL.md"
     register_skill = getattr(ctx, "register_skill", None)
     if callable(register_skill) and skill.is_file():
