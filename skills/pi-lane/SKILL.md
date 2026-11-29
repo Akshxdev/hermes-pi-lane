@@ -62,6 +62,8 @@ Rules:
 3. Use `mode="steer"` to correct a run. The correction lands after the current
    tool calls and before the next model call, so the same run uses it.
 4. Use `mode="follow_up"` to queue work for after the agent stops.
+5. A steer or a follow-up needs a run in flight. On an idle lane, pi takes the
+   message and never runs it, so the call is refused. Use `mode="prompt"`.
 5. A second `prompt` during a run is refused. That refusal is correct. Use
    `steer`, `follow_up`, or `wait`.
 6. Always `stop` a lane when the work is done. A lane holds a pi process and a

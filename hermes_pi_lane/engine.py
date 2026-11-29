@@ -858,7 +858,11 @@ class Lane:
 
     def is_running(self) -> bool:
         with self._cond:
-            return self.run_gen > self.settled_gen or self._pending_runs > 0
+            # A dead lane is not running. Reporting it as running made a send
+            # say "mid-run" instead of naming the death.
+            return not self.dead and (
+                self.run_gen > self.settled_gen or self._pending_runs > 0
+            )
 
     def snapshot(self) -> dict:
         with self._cond:

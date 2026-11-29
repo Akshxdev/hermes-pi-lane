@@ -79,3 +79,20 @@ found these. Test count is now 63.
   as `owner/repo`. It is now a `file://` URL.
 - The manifest declares the licence, platforms and tags, and a test asserts the
   version agrees across the manifest, the package, the skill and the changelog.
+
+### Third audit round
+
+Two external models reviewed the merged tree. Six of their findings were
+already fixed by the second round. Four were real, and the test count is 67.
+
+- An omitted `cwd` resolved to `os.getcwd()`, which is the Hermes home on the
+  gateway and desktop surfaces. pi then ran in the install tree, and a session
+  lookup missed the project's own sessions. It now uses `ctx.session_cwd()`.
+- Each registration now binds its own store to its handlers. Without this, a
+  host that serves several profiles in one process lets the last profile to
+  register take over every other profile's tools.
+- A dead lane reported `is_running()` as true, so a send called it "mid-run"
+  instead of naming the death.
+- A steer or follow-up on an idle lane was accepted and silently dropped by pi.
+  It is now refused, with a fix that names `prompt`.
+- A non-numeric `timeout_s` silently became the default. It is now refused.
