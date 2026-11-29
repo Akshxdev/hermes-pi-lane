@@ -52,27 +52,34 @@ Three things follow from that:
 1. Install the plugin.
 
    ```bash
-   hermes plugins install Akshxdev/hermes-pi-lane
+   hermes plugins install --enable Akshxdev/hermes-pi-lane
    ```
 
 2. To install from a local clone, use a `file://` URL.
 
    ```bash
-   hermes plugins install "file:///absolute/path/to/hermes-pi-lane"
+   hermes plugins install --enable "file:///absolute/path/to/hermes-pi-lane"
    ```
 
    A bare filesystem path is read as `owner/repo`, so it tries GitHub and
    fails. For development, symlink the directory into `$HERMES_HOME/plugins/`
    and enable it instead.
 
-3. Make sure that the install is complete.
+3. Make sure that the plugin is enabled. The install above enables it, and this
+   step is safe to repeat.
+
+   ```bash
+   hermes plugins enable hermes-pi-lane
+   ```
+
+4. Make sure that the install is complete.
 
    ```bash
    hermes plugins doctor hermes-pi-lane
    ```
 
-The doctor command reports two tools. The tools appear in a new session, not in
-the current one. The same session also gains the `pi-lane` skill.
+The doctor command reports two tools. A new session picks up both tools and the
+`pi-lane` skill.
 
 ## Requirements
 
@@ -84,7 +91,8 @@ Make sure that these items are ready before you start:
 - Python 3.10 or later. The plugin needs no third-party Python package.
 
 Windows has code paths for process groups, but no automated test covers it
-yet. Linux and macOS are tested.
+yet. Linux is tested. macOS shares the POSIX code path but has no automated
+test.
 
 Make sure that the provider answers:
 
@@ -99,7 +107,8 @@ pi auth check --provider <name> --json
 | pi | 1.7.0 |
 | Hermes | 0.23.4 |
 
-A different version gives a warning. It does not stop the install.
+The plugin is tested against pi 1.7.0. Any other version gives a warning, not a
+refusal.
 
 ## How it works
 
@@ -117,8 +126,8 @@ Read [`docs/design.md`](docs/design.md) if you want the details.
 > **CAUTION:** pi has no sandbox. Every pi tool call and every `bash` command
 > runs with the permissions of the user who started Hermes.
 
-- **Trust is off by default.** pi ignores project-local files until you allow
-  them for one call.
+- **Trust is off by default.** pi ignores project-local files until the operator
+  enables it for the whole host with `HERMES_PI_LANE_TRUST=1`.
 - **The tool list is short by default.** For review work, ask for a read-only
   list.
 - **An approval dialog is cancelled and logged.** RPC mode has no place to ask
@@ -141,7 +150,7 @@ Read [`docs/design.md`](docs/design.md) if you want the details.
 If you change the code, run these commands:
 
 ```bash
-python -m pytest -q                    # 73 tests, no model call
+python -m pytest -q                    # 76 tests, no model call
 hermes plugins validate .              # manifest and safety checks
 hermes plugins doctor .                # import and registration
 ```

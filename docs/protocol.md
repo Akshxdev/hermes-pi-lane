@@ -31,9 +31,7 @@ of truth for the session binding is enough.
 | stdin | `steer` | Correct a run after its current tool calls. |
 | stdin | `follow_up` | Queue work for after the agent stops. |
 | stdin | `abort` | Stop the run and wait for idle. |
-| stdin | `clear_queue` | Drop queued steer and follow-up text. |
 | stdin | `get_state` | Model, thinking level, session id, `isStreaming`. |
-| stdin | `get_session_stats` | Tokens and cost. |
 | stdout | `response` | `{type, command, success, data?, error?, id?}`. |
 | stdout | `agent_start` | One low-level run started. |
 | stdout | `message_update` | `assistantMessageEvent`; `text_delta` carries text. |

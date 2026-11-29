@@ -23,7 +23,7 @@ One task, one answer. The call blocks until pi settles or the budget expires.
 | `tools` | string | `read,bash,edit,write` | Tool allowlist. Plain names replace the whole selection. |
 | `trust` | — | — | Removed. Project trust is an operator setting, not a tool argument. |
 | `timeout_s` | number | 240 | Budget. Clamped to 1 to 360. |
-| `pi_path` | — | — | Removed. Set `HERMES_PI_LANE_PI` instead. |
+| `pi_path` | — | — | Not a tool argument. Set `HERMES_PI_LANE_PI`; a supplied `pi_path` is accepted only when it matches that binary. |
 
 ### Operator settings
 
@@ -35,10 +35,9 @@ Set them in the environment that runs Hermes.
 | `HERMES_PI_LANE_PI` | Absolute path to the pi binary. Use it when pi is not on `PATH`. |
 | `HERMES_PI_LANE_TRUST` | `1` passes `--approve` and lets pi load project-local config and extensions. Default is `--no-approve`. |
 
-`pi_path` and `trust` are not tool arguments. A tool call that names them is
-refused, because the agent's context can contain text from the repository under
-review, and that text must not decide which binary runs or which project code
-loads.
+A tool call that sets `trust` is refused, and so is a `pi_path` that differs
+from the operator's binary. Neither can choose something the environment did
+not already choose.
 
 ### Result
 
@@ -72,19 +71,20 @@ One long-lived pi child in RPC mode. One action per call.
 | `wait` | `lane_id` | Blocks until the run settles, up to `timeout_s`. |
 | `status` | optional `lane_id` | One lane, or every lane plus orphans. |
 | `logs` | `lane_id` | Recent events, the log path, the stderr tail, cancelled dialogs. |
-| `stop` | `lane_id` | Closes stdin, waits, then clears the process group. An orphan id is killed and cleared. |
+| `stop` | `lane_id` | Closes stdin, waits, then clears the process group. An orphan is cleared only when its pid still names a pi binary and is outside the plugin's process group; otherwise the call returns `stopped: false` and the orphan stays listed. |
 | `abort` | `lane_id` | Stops the current run and waits for idle. |
 
-A `send` result carries the same run fields as a delegate result.
-`tokens_run` and `tool_calls_run` are the deltas for that run. `tokens` and
-`tool_calls` are lane-lifetime totals.
+A `send` with `wait_s` above zero carries the run outcome under `result`:
+`text`, `settled`, `stop_reason`, `dead`/`dead_reason`, `tokens`/`tokens_run`
+and `tool_calls`/`tool_calls_run`. The `_run` fields are the deltas for that
+run; the others are lane-lifetime totals.
 
 ### Arguments
 
 | Argument | Type | Used by | Meaning |
 | :--- | :--- | :--- | :--- |
 | `action` | enum | all | Required. One of the seven above. |
-| `lane_id` | string | all except `start` | Target lane. |
+| `lane_id` | string | all except `start` and `status` | Target lane. |
 | `message` | string | `send` | The text to send. |
 | `mode` | enum | `send` | `prompt`, `steer` or `follow_up`. Default `prompt`. `steer` and `follow_up` need a run in flight. |
 | `wait_s` | number | `send` | Block inside the send for this many seconds. Maximum 300. |
@@ -95,7 +95,7 @@ A `send` result carries the same run fields as a delegate result.
 | `model`, `provider`, `thinking` | string | `start` | Model selection. |
 | `tools` | string | `start` | Tool allowlist. |
 | `trust` | — | `start` | Removed. Project trust is an operator setting. |
-| `pi_path` | — | `start` | Removed. Set `HERMES_PI_LANE_PI` instead. |
+| `pi_path` | — | `start` | Not a tool argument. Set `HERMES_PI_LANE_PI`; a supplied `pi_path` is accepted only when it matches that binary. |
 
 ### Sending rules
 
@@ -126,7 +126,7 @@ the refusal names the lane that holds it.
 | `pi_not_found` | pi is not on `PATH`. | Run the install command in `fix`. |
 | `pi_not_runnable` | pi cannot print a version. | Run `pi --version` by hand. |
 | `command_timeout` | pi did not answer a command. | Read `logs`, then `abort`. |
-| `provider_error` | pi ended the turn with a provider error. | Read `error_message`. Check the credentials. |
+| `provider_error` | pi ended the turn with a provider error. | Read `error`. Check the credentials. |
 | `command_rejected` | pi refused the command. | Read `error`. Check `pi --help`. |
 | `lane_dead` | The child exited. | Read the log. Start a new lane. |
 | `lane_not_found` | No lane with that id. | Call `status`. |
@@ -138,10 +138,11 @@ the refusal names the lane that holds it.
 
 ## Logs
 
-A lane writes every RPC record to a JSONL file under
-`$HERMES_HOME/plugin-data/hermes-pi-lane/logs/`. The location is outside the
-plugin's install tree, so a plugin update or removal does not erase the ledger
-or the logs. The file is created with owner-only permissions. Common token shapes
+A lane writes every RPC record to a JSONL file under the plugin's data
+directory (`<data-dir>/logs/`). When the host does not supply a data directory,
+that is `$HERMES_HOME/plugin-data/hermes-pi-lane/logs/`. The location is
+outside the plugin's install tree, so a plugin update or removal does not erase
+the ledger or the logs. The file is created with owner-only permissions. Common token shapes
 are replaced before a record reaches the disk, including a value nested inside
 JSON text. The log still holds the full run, so treat it as sensitive.
 
@@ -157,5 +158,5 @@ to list orphans.
 
 ## Version policy
 
-The plugin reads the pi version and warns when it is not the tested version.
-It refuses only when pi cannot run. A number alone never blocks the plugin.
+The plugin is tested against pi 1.7.0. Any other version gives a warning, not a
+refusal. It refuses only when pi cannot run. A number alone never blocks the plugin.
