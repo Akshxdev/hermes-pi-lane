@@ -113,7 +113,7 @@ already fixed by the second round. Four were real, and the test count is 67.
 ### Security audit before release
 
 Three independent reviews plus a privacy scan, run before the repository went
-public. 75 tests.
+public. 76 tests.
 
 - `pi_path` and `trust` are no longer tool arguments. The version probe used to
   execute any file named `pi` that a tool call named, so prompt-injected text
