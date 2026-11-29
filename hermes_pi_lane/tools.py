@@ -21,12 +21,13 @@ from pathlib import Path
 
 from . import capabilities, config
 from .engine import LaneSpec
-from .errors import BadArgument, PiLaneError
+from .errors import BadArgument, LaneDead, PiLaneError
 from .store import LaneStore
 
 logger = logging.getLogger(__name__)
 
 _STORE: LaneStore | None = None
+_STORE_KEY: str | None = None
 _STORE_LOCK = threading.Lock()
 
 LANE_ACTIONS = ("start", "send", "wait", "status", "logs", "stop", "abort")
@@ -42,10 +43,21 @@ def _dumps(payload: dict) -> str:
 
 
 def _clamp(value, low: float, high: float, default: float) -> float:
+    """Read a number, or fail. A typo must not silently become the default."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise BadArgument(
+            f"Expected a number, got {type(value).__name__}.",
+            fix="Pass a number of seconds.",
+        )
     try:
         number = float(value)
     except (TypeError, ValueError):
-        number = default
+        raise BadArgument(
+            f"Expected a number of seconds, got {value!r}.",
+            fix="Pass a number of seconds.",
+        ) from None
     return max(low, min(high, number))
 
 
@@ -68,8 +80,10 @@ def _text_arg(args: dict, name: str, required: bool = False) -> str | None:
     return value
 
 
-def _cwd_arg(args: dict) -> str:
-    raw = args.get("cwd") or os.getcwd()
+def _cwd_arg(args: dict, default: str | None = None) -> str:
+    # os.getcwd() is the Hermes home on the gateway and desktop surfaces, so
+    # the host's session directory must win over it.
+    raw = args.get("cwd") or default or os.getcwd()
     if not isinstance(raw, str):
         raise BadArgument("cwd must be a string.", fix="Pass a directory path.")
     cwd = os.path.abspath(os.path.expanduser(raw))
@@ -190,7 +204,9 @@ def _pi_path_arg(args: dict) -> str | None:
     return resolved
 
 
-def _spec_from_args(args: dict, *, purpose: str) -> LaneSpec:
+def _spec_from_args(
+    args: dict, *, purpose: str, default_cwd: str | None = None
+) -> LaneSpec:
     thinking = _text_arg(args, "thinking")
     if thinking is not None and thinking not in THINKING:
         raise BadArgument(
@@ -199,7 +215,7 @@ def _spec_from_args(args: dict, *, purpose: str) -> LaneSpec:
             argument="thinking",
         )
     return LaneSpec(
-        cwd=_cwd_arg(args),
+        cwd=_cwd_arg(args, default_cwd),
         session_id=_session_id_arg(args),
         model=_text_arg(args, "model"),
         provider=_text_arg(args, "provider"),
@@ -226,7 +242,11 @@ def _error_payload(exc: BaseException) -> dict:
 # ------------------------------------------------------------------ pi_delegate
 
 
-def pi_delegate(args: dict) -> str:
+def pi_delegate(
+    args: dict,
+    store: LaneStore | None = None,
+    default_cwd: str | None = None,
+) -> str:
     session_id: str | None = None
     try:
         prompt = _text_arg(args, "prompt", required=True) or ""
@@ -239,7 +259,7 @@ def pi_delegate(args: dict) -> str:
         # Choose the id before anything can fail. A bad path, a missing binary
         # or a locked session then still hands back the handle to resume with.
         session_id = _text_arg(args, "session_id") or f"pi-{uuid.uuid4().hex[:8]}"
-        spec = _spec_from_args(args, purpose="delegate")
+        spec = _spec_from_args(args, purpose="delegate", default_cwd=default_cwd)
         spec.session_id = session_id
         budget = _clamp(
             args.get("timeout_s"),
@@ -248,7 +268,7 @@ def pi_delegate(args: dict) -> str:
             config.DEFAULT_DELEGATE_BUDGET_S,
         )
         info, warnings = _pi_info(args.get("pi_path"))
-        store = _store()
+        store = store or _store()
         started = time.monotonic()
         deadline = started + budget
 
@@ -360,7 +380,11 @@ def pi_delegate(args: dict) -> str:
 # ---------------------------------------------------------------------- pi_lane
 
 
-def pi_lane(args: dict) -> str:
+def pi_lane(
+    args: dict,
+    store: LaneStore | None = None,
+    default_cwd: str | None = None,
+) -> str:
     try:
         action = _text_arg(args, "action", required=True)
         action = action.strip().lower()
@@ -370,9 +394,9 @@ def pi_lane(args: dict) -> str:
                 fix=f"Use one of: {', '.join(LANE_ACTIONS)}.",
                 action=action,
             )
-        store = _store()
+        store = store or _store()
         if action == "start":
-            return _dumps(_lane_start(args, store))
+            return _dumps(_lane_start(args, store, default_cwd))
         if action == "status":
             return _dumps(_lane_status(args, store))
         lane_id = _text_arg(args, "lane_id", required=True) or ""
@@ -426,8 +450,10 @@ def pi_lane(args: dict) -> str:
         return _dumps(_error_payload(exc))
 
 
-def _lane_start(args: dict, store: LaneStore) -> dict:
-    spec = _spec_from_args(args, purpose="lane")
+def _lane_start(
+    args: dict, store: LaneStore, default_cwd: str | None = None
+) -> dict:
+    spec = _spec_from_args(args, purpose="lane", default_cwd=default_cwd)
     info, warnings = _pi_info(args.get("pi_path"))
     lane = store.start(spec)
     snapshot = lane.snapshot()
@@ -467,11 +493,25 @@ def _lane_send(args: dict, lane) -> dict:
             mode=mode,
         )
     wait_s = _clamp(args.get("wait_s"), 0.0, 300.0, 0.0)
+    if lane.dead:
+        raise LaneDead(
+            f"Lane {lane.lane_id} is dead: {lane.dead_reason or 'the child exited.'}",
+            fix="Start a new lane, or resume the work with pi_delegate and this session id.",
+            lane=lane.lane_id,
+        )
     if mode == "prompt" and lane.is_running():
         raise BadArgument(
             "The lane is mid-run. A second prompt would be rejected.",
             fix="Use mode=steer to correct the run, mode=follow_up to queue work "
                 "after it, or action=wait to block until it settles.",
+            lane=lane.lane_id,
+        )
+    if mode != "prompt" and not lane.is_running():
+        # pi accepts a steer or follow-up on an idle lane and then never runs
+        # it. A silent no-op is worse than a clear refusal.
+        raise BadArgument(
+            f"Lane {lane.lane_id} is idle. pi queues a {mode} for a run that never starts.",
+            fix="Use mode=prompt to start a run on an idle lane.",
             lane=lane.lane_id,
         )
     generation = lane.begin_run()
@@ -655,24 +695,45 @@ LANE_SCHEMA = {
 
 
 def register_tools(ctx) -> None:
-    global _STORE
+    global _STORE, _STORE_KEY
     data_dir = _data_dir(ctx)
+    # os.getcwd() is the Hermes home on the gateway and desktop surfaces, so an
+    # omitted cwd must resolve to the session's directory when the host knows it.
+    default_cwd: str | None = None
+    getter = getattr(ctx, "session_cwd", None)
+    if callable(getter):
+        try:
+            value = getter()
+            default_cwd = str(value) if value else None
+        except Exception:  # a host fault must not stop registration
+            default_cwd = None
+    store = LaneStore(data_dir)
     with _STORE_LOCK:
-        previous = _STORE
+        # Only a second registration for the same directory is a reload. A host
+        # that serves several profiles must not have them stop each other.
+        previous = _STORE if _STORE_KEY == data_dir else None
+        _STORE = store
+        _STORE_KEY = data_dir
     if previous is not None:
         # A reload must not orphan the lanes the old store owned.
         try:
             previous.stop_all()
         except Exception as exc:  # never block registration on cleanup
             logger.warning("hermes-pi-lane: could not stop the previous store (%s)", exc)
-    store = LaneStore(data_dir)
-    with _STORE_LOCK:
-        _STORE = store
+
+    # Bind the store and the directory to these handlers. Reaching for a module
+    # global would let the last profile to register hijack every other profile.
+    def delegate(args: dict) -> str:
+        return pi_delegate(args, store=store, default_cwd=default_cwd)
+
+    def lane(args: dict) -> str:
+        return pi_lane(args, store=store, default_cwd=default_cwd)
+
     ctx.register_tool(
         name="pi_delegate",
         toolset="pi",
         schema=DELEGATE_SCHEMA,
-        handler=pi_delegate,
+        handler=delegate,
         description=DELEGATE_SCHEMA["description"],
         emoji="\U0001f9f1",
     )
@@ -680,17 +741,14 @@ def register_tools(ctx) -> None:
         name="pi_lane",
         toolset="pi",
         schema=LANE_SCHEMA,
-        handler=pi_lane,
+        handler=lane,
         description=LANE_SCHEMA["description"],
         emoji="\U0001f517",
     )
     unload = getattr(ctx, "on_unload", None)
     if callable(unload):
         def _shutdown() -> None:
-            with _STORE_LOCK:
-                store = _STORE
-            if store is not None:
-                store.stop_all()
+            store.stop_all()
 
         unload(_shutdown)
     skill = Path(__file__).resolve().parent.parent / "skills" / "pi-lane" / "SKILL.md"

@@ -15,7 +15,7 @@ One task, one answer. The call blocks until pi settles or the budget expires.
 | Argument | Type | Default | Meaning |
 | :--- | :--- | :--- | :--- |
 | `prompt` | string | required | The task. Name the files inside the text, because pi rejects `@file` arguments in RPC mode. |
-| `cwd` | string | current directory | Working directory for the run. |
+| `cwd` | string | the session directory | Working directory for the run. |
 | `session_id` | string | generated | Continue a named session, or start one with this name. |
 | `model` | string | pi default | Model pattern. Accepts `provider/id` and a `:thinking` suffix. |
 | `provider` | string | pi default | Provider to search for the model. |
@@ -71,11 +71,11 @@ A `send` result carries the same run fields as a delegate result.
 | `action` | enum | all | Required. One of the seven above. |
 | `lane_id` | string | all except `start` | Target lane. |
 | `message` | string | `send` | The text to send. |
-| `mode` | enum | `send` | `prompt`, `steer` or `follow_up`. Default `prompt`. |
+| `mode` | enum | `send` | `prompt`, `steer` or `follow_up`. Default `prompt`. `steer` and `follow_up` need a run in flight. |
 | `wait_s` | number | `send` | Block inside the send for this many seconds. Maximum 300. |
 | `timeout_s` | number | `wait` | Block for this many seconds. Maximum 300. |
 | `limit` | integer | `logs` | How many recent events. Maximum 50. |
-| `cwd` | string | `start` | Working directory. |
+| `cwd` | string | `start` | Working directory. Defaults to the session directory. |
 | `session_id` | string | `start` | Named session, or an ephemeral one. |
 | `model`, `provider`, `thinking` | string | `start` | Model selection. |
 | `tools` | string | `start` | Tool allowlist. |

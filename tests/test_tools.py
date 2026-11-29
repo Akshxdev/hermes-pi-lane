@@ -9,8 +9,9 @@ import pytest
 
 
 class FakeCtx:
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, cwd=None):
         self.data_dir = str(data_dir)
+        self._cwd = str(cwd) if cwd else None
         self.tools = {}
         self.unload = []
         self.skill = None
@@ -20,6 +21,9 @@ class FakeCtx:
 
     def plugin_data_dir(self, *args):
         return self.data_dir
+
+    def session_cwd(self):
+        return self._cwd
 
     def on_unload(self, callback):
         self.unload.append(callback)
@@ -264,6 +268,79 @@ def test_a_handled_prompt_does_not_burn_the_budget(
     assert out["status"] == "ok"
     assert out["disposition"] == "handled"
     assert time.monotonic() - started < 10, "a handled prompt must not wait out the budget"
+
+
+def test_an_omitted_cwd_uses_the_session_directory(tools_module, fake_pi, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    context = FakeCtx(tmp_path / "data", cwd=project)
+    tools_module.register_tools(context)
+    try:
+        started = json.loads(
+            context.tools["pi_lane"]["handler"]({"action": "start", "pi_path": fake_pi})
+        )
+        assert started["lane"]["cwd"] == str(project), "os.getcwd() must not win over the session"
+    finally:
+        for callback in context.unload:
+            callback()
+
+
+def test_one_registration_does_not_take_over_another(tools_module, fake_pi, tmp_path):
+    first = FakeCtx(tmp_path / "one")
+    second = FakeCtx(tmp_path / "two")
+    tools_module.register_tools(first)
+    try:
+        started = json.loads(
+            first.tools["pi_lane"]["handler"](
+                {"action": "start", "pi_path": fake_pi, "cwd": str(tmp_path)}
+            )
+        )
+        lane_id = started["lane_id"]
+        tools_module.register_tools(second)
+        status = json.loads(
+            first.tools["pi_lane"]["handler"]({"action": "status", "lane_id": lane_id})
+        )
+        assert status["status"] == "ok", "the first profile lost its own lane"
+        assert status["lane"]["state"] != "dead"
+    finally:
+        for context in (first, second):
+            for callback in context.unload:
+                callback()
+
+
+def test_steer_on_an_idle_lane_is_refused(ctx, tools_module, fake_pi, tmp_path):
+    started = json.loads(
+        tools_module.pi_lane(
+            {"action": "start", "pi_path": fake_pi, "cwd": str(tmp_path)}
+        )
+    )
+    out = json.loads(
+        tools_module.pi_lane(
+            {
+                "action": "send",
+                "lane_id": started["lane_id"],
+                "mode": "steer",
+                "message": "go left",
+            }
+        )
+    )
+    assert out["status"] == "error"
+    assert out["code"] == "bad_argument", "a silent no-op must be refused"
+
+
+def test_a_non_numeric_timeout_is_refused(ctx, tools_module, fake_pi, tmp_path):
+    out = json.loads(
+        tools_module.pi_delegate(
+            {
+                "prompt": "x",
+                "cwd": str(tmp_path),
+                "pi_path": fake_pi,
+                "timeout_s": "soon",
+            }
+        )
+    )
+    assert out["status"] == "error"
+    assert out["code"] == "bad_argument"
 
 
 def test_the_version_is_the_same_in_every_file(pkg, root):
