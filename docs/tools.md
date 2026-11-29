@@ -32,8 +32,8 @@ One task, one answer. The call blocks until pi settles or the budget expires.
 | `status` | `ok`, `aborted`, `timeout` or `error`. |
 | `text` | Final assistant text, capped at 20,000 characters. |
 | `session_id` | Always present once the call starts. Resumes the same work. |
-| `tokens` | `input`, `output`, `total`, `cache_read`, `cost`. |
-| `tool_calls` | Count of tool calls pi made. |
+| `tokens` | Lane-lifetime totals for `input`, `output`, `total`, `cache_read`, `cost`. |
+| `tool_calls` | Lane-lifetime count of tool calls. |
 | `exit_reason` | `settled`, `aborted`, `timeout` or `dead`. |
 | `duration_s` | Wall time. |
 | `lane_id` | The internal lane that ran the task. |
@@ -57,8 +57,12 @@ One long-lived pi child in RPC mode. One action per call.
 | `wait` | `lane_id` | Blocks until the run settles, up to `timeout_s`. |
 | `status` | optional `lane_id` | One lane, or every lane plus orphans. |
 | `logs` | `lane_id` | Recent events, the log path, the stderr tail, cancelled dialogs. |
-| `stop` | `lane_id` | Closes stdin, waits, then signals the process group. An orphan id is killed and cleared. |
+| `stop` | `lane_id` | Closes stdin, waits, then clears the process group. An orphan id is killed and cleared. |
 | `abort` | `lane_id` | Stops the current run and waits for idle. |
+
+A `send` result carries the same run fields as a delegate result.
+`tokens_run` and `tool_calls_run` are the deltas for that run. `tokens` and
+`tool_calls` are lane-lifetime totals.
 
 ### Arguments
 
@@ -107,8 +111,8 @@ the refusal names the lane that holds it.
 | `pi_not_found` | pi is not on `PATH`. | Run the install command in `fix`. |
 | `pi_not_runnable` | pi cannot print a version. | Run `pi --version` by hand. |
 | `command_timeout` | pi did not answer a command. | Read `logs`, then `abort`. |
+| `provider_error` | pi ended the turn with a provider error. | Read `error_message`. Check the credentials. |
 | `command_rejected` | pi refused the command. | Read `error`. Check `pi --help`. |
-| `lane_busy` | A run is in flight. | Use `steer`, or `wait`. |
 | `lane_dead` | The child exited. | Read the log. Start a new lane. |
 | `lane_not_found` | No lane with that id. | Call `status`. |
 | `lane_limit_reached` | Four lanes are open. | Stop one. |
@@ -119,8 +123,10 @@ the refusal names the lane that holds it.
 
 ## Logs
 
-A lane writes every RPC record to a JSONL file under the profile's plugin data
-directory. The file is created with owner-only permissions. Common token shapes
+A lane writes every RPC record to a JSONL file under
+`$HERMES_HOME/plugin-data/hermes-pi-lane/logs/`. The location is outside the
+plugin's install tree, so a plugin update or removal does not erase the ledger
+or the logs. The file is created with owner-only permissions. Common token shapes
 are replaced before a record reaches the disk, including a value nested inside
 JSON text. The log still holds the full run, so treat it as sensitive.
 

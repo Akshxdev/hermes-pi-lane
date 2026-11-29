@@ -131,10 +131,25 @@ def main() -> int:
             streaming = False
             respond(cid, "prompt", success=False, error="prompt rejected for the test")
             return
+        if SCENARIO == "handled":
+            streaming = False
+            respond(cid, "prompt", {"disposition": "handled"})
+            return
         respond(cid, "prompt", {"disposition": "started"})
         emit("agent_start")
         if SCENARIO == "crash":
             os._exit(3)
+        if SCENARIO == "provider_error":
+            emit("message_end", message={
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": "401 unauthorized: invalid api key",
+            })
+            emit("agent_end", messages=1)
+            emit("agent_settled", aborted=False)
+            streaming = False
+            return
         if SCENARIO == "badjson":
             sys.stdout.write("{not json at all\n")
             sys.stdout.flush()

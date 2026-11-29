@@ -44,3 +44,38 @@ First version.
 - Dead code removed: `check_auth`, `clear_queue`, `get_stats`, `drop_orphan`.
 - `pyproject.toml` replaced with `pytest.ini`, matching the official plugin
   layout.
+
+### Second audit round
+
+Six independent reviews (four Hermes subagents and two Antigravity models)
+found these. Test count is now 63.
+
+- Commands are written by a dedicated thread. A child that stops reading stdin
+  blocks a direct write forever, and an abort queued behind it never arrives.
+  A blocked write now fails and kills the lane.
+- The graceful stop path now clears the whole process group. pi can leave a
+  background child holding the pipes, which kept the reader threads alive.
+- A prompt that pi accepted but never started left the lane looking busy
+  forever. It is released on settle and on death.
+- `follow_up` and `steer` with `wait_s` returned the previous run's answer.
+  A steer waits for idle. A prompt or follow-up waits for its own run.
+- A provider failure is reported as `provider_error`, not `ok` with empty text.
+- A prompt that an extension consumed (`disposition: handled`) returns at once
+  instead of waiting out the whole budget.
+- `stop` reaches an orphan lane. A live orphan also reserves its session, so a
+  resume cannot open a second writer on one session file.
+- Runtime data moved to `$HERMES_HOME/plugin-data/hermes-pi-lane`, outside the
+  install tree that `hermes plugins remove` deletes.
+- One-way UI notices are no longer answered or counted as cancelled dialogs.
+- Token and tool-call counts report per-run deltas as `tokens_run` and
+  `tool_calls_run`.
+- Bounds added: stderr lines, buffered text, and a 64 MB log cap.
+- A deeply nested JSON record no longer kills the reader thread.
+- The log opens with `O_NOFOLLOW` and is `fchmod`-ed to 0600. Lane ids are a
+  full UUID.
+- `pi_path` must resolve to a pi binary, and `session_id` is restricted to a
+  safe character set.
+- The local install command in the README used a bare path, which Hermes reads
+  as `owner/repo`. It is now a `file://` URL.
+- The manifest declares the licence, platforms and tags, and a test asserts the
+  version agrees across the manifest, the package, the skill and the changelog.

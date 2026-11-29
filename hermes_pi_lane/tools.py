@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -84,10 +85,13 @@ def _cwd_arg(args: dict) -> str:
 def _data_dir(ctx) -> str:
     """Return a profile-scoped directory for the ledger and the logs.
 
-    Hermes 0.23.4 has no ``plugin_data_dir`` on the plugin context, so the
-    location comes from ``HERMES_HOME``. Every Hermes surface sets it: the
-    CLI, the gateway, a cron run and a kanban worker.
+    It must sit outside the plugin's own install tree: ``hermes plugins remove``
+    deletes that tree, and the crash ledger is exactly what a user needs then.
     """
+    state = getattr(ctx, "state", None)
+    state_dir = getattr(state, "data_dir", None)
+    if state_dir:
+        return str(state_dir)
     getter = getattr(ctx, "plugin_data_dir", None)
     if callable(getter):
         for args in ((), ("hermes-pi-lane",)):
@@ -107,7 +111,7 @@ def _data_dir(ctx) -> str:
             home = os.path.join(real_home, ".hermes", "profiles", str(profile))
         else:
             home = os.path.join(real_home, ".hermes")
-    return os.path.join(home, "plugins", "hermes-pi-lane", "data")
+    return os.path.join(home, "plugin-data", "hermes-pi-lane")
 
 
 def _store() -> LaneStore:
@@ -152,6 +156,40 @@ def _bool_arg(args: dict, name: str, default: bool = False) -> bool:
     )
 
 
+# pi binds a session to a working directory. Keep the id to characters that are
+# safe in a filename, because a build without pi's own check builds the session
+# path from this value.
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PI_NAMES = ("pi", "pi.exe", "pi.cmd", "pi.bat")
+
+
+def _session_id_arg(args: dict) -> str | None:
+    value = _text_arg(args, "session_id")
+    if value is None:
+        return None
+    if not _SESSION_ID_RE.match(value):
+        raise BadArgument(
+            "The 'session_id' value has characters that are not allowed.",
+            fix="Use letters, digits, dot, dash or underscore, up to 64 characters.",
+            argument="session_id",
+        )
+    return value
+
+
+def _pi_path_arg(args: dict) -> str | None:
+    value = _text_arg(args, "pi_path")
+    if value is None:
+        return None
+    resolved = os.path.realpath(os.path.expanduser(value))
+    if os.path.basename(resolved).lower() not in _PI_NAMES:
+        raise BadArgument(
+            "The 'pi_path' value does not point to a pi executable.",
+            fix="Pass the path to pi itself, or omit pi_path and let the plugin find it.",
+            argument="pi_path",
+        )
+    return resolved
+
+
 def _spec_from_args(args: dict, *, purpose: str) -> LaneSpec:
     thinking = _text_arg(args, "thinking")
     if thinking is not None and thinking not in THINKING:
@@ -162,13 +200,13 @@ def _spec_from_args(args: dict, *, purpose: str) -> LaneSpec:
         )
     return LaneSpec(
         cwd=_cwd_arg(args),
-        session_id=_text_arg(args, "session_id"),
+        session_id=_session_id_arg(args),
         model=_text_arg(args, "model"),
         provider=_text_arg(args, "provider"),
         thinking=thinking,
         tools=_text_arg(args, "tools") or config.DEFAULT_TOOLS,
         trust=_bool_arg(args, "trust"),
-        pi_path=_text_arg(args, "pi_path"),
+        pi_path=_pi_path_arg(args),
         purpose=purpose,
     )
 
@@ -223,11 +261,31 @@ def pi_delegate(args: dict) -> str:
         )
         settled = False
         aborted = False
+        disposition = None
         outcome: dict = {"settled": False, "reason": "error"}
         try:
             generation = lane.begin_run()
-            lane.prompt(prompt, timeout=min(config.PROMPT_TIMEOUT_S, remaining()))
-            outcome = lane.wait_run(generation, max(0.0, deadline - time.monotonic()))
+            accepted = lane.prompt(prompt, timeout=min(config.PROMPT_TIMEOUT_S, remaining()))
+            disposition = (accepted or {}).get("disposition")
+            if disposition == "handled":
+                # An extension consumed the prompt, so no run will start.
+                # Waiting would burn the whole budget for nothing.
+                outcome = {
+                    "settled": True,
+                    "reason": None,
+                    "aborted": False,
+                    "text": "",
+                    "tokens": {},
+                    "tokens_run": {},
+                    "tool_calls": 0,
+                    "tool_calls_run": 0,
+                    "stop_reason": "handled",
+                    "error_message": None,
+                    "dead": False,
+                    "dead_reason": None,
+                }
+            else:
+                outcome = lane.wait_run(generation, max(0.0, deadline - time.monotonic()))
             settled = bool(outcome.get("settled"))
             aborted = bool(outcome.get("aborted"))
             if not settled:
@@ -243,7 +301,12 @@ def pi_delegate(args: dict) -> str:
             except PiLaneError:
                 pass
         elapsed = round(time.monotonic() - started, 1)
-        if settled and aborted:
+        provider_failed = outcome.get("stop_reason") == "error" or bool(
+            outcome.get("error_message")
+        )
+        if settled and provider_failed:
+            status = "error"
+        elif settled and aborted:
             status = "aborted"
         elif settled:
             status = "ok"
@@ -255,6 +318,8 @@ def pi_delegate(args: dict) -> str:
             "status": status,
             "text": outcome.get("text") or "",
             "session_id": session_id,
+            "disposition": disposition,
+            "stop_reason": outcome.get("stop_reason"),
             "tokens": outcome.get("tokens") or {},
             "tool_calls": outcome.get("tool_calls", 0),
             "exit_reason": "aborted" if aborted else ("settled" if settled else (outcome.get("reason") or "unknown")),
@@ -265,8 +330,18 @@ def pi_delegate(args: dict) -> str:
             "warnings": warnings,
         }
         if outcome.get("dead") and outcome.get("dead_reason"):
+            payload["code"] = "lane_dead"
             payload["error"] = outcome["dead_reason"]
             payload["fix"] = "Read the lane log, then resume with the same session_id."
+        elif status == "error":
+            payload["code"] = "provider_error"
+            payload["error"] = outcome.get("error_message") or (
+                "pi ended the turn with stop reason %r." % (outcome.get("stop_reason"),)
+            )
+            payload["fix"] = (
+                "Check the provider credentials with `pi auth check --provider <name> --json`, "
+                f"then resume with session_id={session_id!r}."
+            )
         if status == "timeout":
             payload["fix"] = (
                 f"The budget of {budget:.0f} s expired. Resume with pi_delegate and "
@@ -300,15 +375,27 @@ def pi_lane(args: dict) -> str:
             return _dumps(_lane_start(args, store))
         if action == "status":
             return _dumps(_lane_status(args, store))
-        lane_id = _text_arg(args, "lane_id", required=True)
+        lane_id = _text_arg(args, "lane_id", required=True) or ""
+        if action == "stop":
+            # stop must reach an orphan, and store.get cannot resolve one.
+            result = store.stop(lane_id)
+            return _dumps({"status": "ok", "lane_id": lane_id, **result})
         lane = store.get(lane_id)
         if action == "send":
             return _dumps(_lane_send(args, lane))
         if action == "wait":
             timeout = _clamp(args.get("timeout_s"), 1.0, 300.0, 60.0)
             outcome = lane.wait_idle(timeout)
-            return _dumps({"status": "ok" if outcome["settled"] else "timeout",
-                           "lane_id": lane.lane_id, **outcome})
+            if outcome["settled"]:
+                status = "ok"
+            elif outcome.get("dead"):
+                status = "error"
+            else:
+                status = "timeout"
+            payload = {"status": status, "lane_id": lane.lane_id, **outcome}
+            if outcome.get("dead"):
+                payload["code"] = "lane_dead"
+            return _dumps(payload)
         if action == "logs":
             limit = int(_clamp(args.get("limit"), 1, config.LOG_TAIL_EVENTS, 20))
             recent = list(lane.events)[-limit:]
@@ -380,16 +467,15 @@ def _lane_send(args: dict, lane) -> dict:
             mode=mode,
         )
     wait_s = _clamp(args.get("wait_s"), 0.0, 300.0, 0.0)
-    generation = 0
+    if mode == "prompt" and lane.is_running():
+        raise BadArgument(
+            "The lane is mid-run. A second prompt would be rejected.",
+            fix="Use mode=steer to correct the run, mode=follow_up to queue work "
+                "after it, or action=wait to block until it settles.",
+            lane=lane.lane_id,
+        )
+    generation = lane.begin_run()
     if mode == "prompt":
-        if lane.is_running():
-            raise BadArgument(
-                "The lane is mid-run. A second prompt would be rejected.",
-                fix="Use mode=steer to correct the run, mode=follow_up to queue work "
-                    "after it, or action=wait to block until it settles.",
-                lane=lane.lane_id,
-            )
-        generation = lane.begin_run()
         data = lane.prompt(message)
     elif mode == "steer":
         data = lane.steer(message)
@@ -403,7 +489,11 @@ def _lane_send(args: dict, lane) -> dict:
         "disposition": (data or {}).get("disposition"),
     }
     if wait_s > 0:
-        outcome = lane.wait_run(generation, wait_s) if mode == "prompt" else lane.wait_idle(wait_s)
+        # A steer lands in the current run; a prompt or follow-up starts a new
+        # one, so waiting for "idle" would return the previous answer.
+        outcome = (
+            lane.wait_idle(wait_s) if mode == "steer" else lane.wait_run(generation, wait_s)
+        )
         payload["waited"] = True
         payload["result"] = outcome
         if not outcome.get("settled"):

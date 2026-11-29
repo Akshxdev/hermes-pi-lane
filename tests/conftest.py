@@ -47,6 +47,11 @@ def pkg():
 
 
 @pytest.fixture(scope="session")
+def root():
+    return ROOT
+
+
+@pytest.fixture(scope="session")
 def protocol():
     return load("protocol")
 

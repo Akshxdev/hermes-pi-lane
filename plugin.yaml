@@ -1,8 +1,18 @@
 name: hermes-pi-lane
-label: Hermes pi Lane
+label: Hermes Pi Lane
 kind: standalone
 version: 0.1.0
 author: Akshxdev
+license: MIT
+platforms:
+  - linux
+  - macos
+  - windows
+tags:
+  - coding-agent
+  - delegation
+  - rpc
+  - subprocess
 homepage: https://github.com/Akshxdev/hermes-pi-lane
 description: >
   Runs the pi coding agent as a delegated worker under Hermes.

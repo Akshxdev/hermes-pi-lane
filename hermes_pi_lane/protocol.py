@@ -22,7 +22,8 @@ def decode(line: bytes):
     """Decode one line. Return None when the line is not a JSON object."""
     try:
         value = json.loads(line)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        # RecursionError: a deeply nested record must not kill the reader.
         return None
     return value if isinstance(value, dict) else None
 

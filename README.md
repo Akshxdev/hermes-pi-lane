@@ -51,11 +51,15 @@ Three things follow from that:
    hermes plugins install Akshxdev/hermes-pi-lane
    ```
 
-2. If you work from a local clone, install from the path.
+2. To install from a local clone, use a `file://` URL.
 
    ```bash
-   hermes plugins install /path/to/hermes-pi-lane
+   hermes plugins install "file:///absolute/path/to/hermes-pi-lane"
    ```
+
+   A bare filesystem path is read as `owner/repo`, so it tries GitHub and
+   fails. For development, symlink the directory into `$HERMES_HOME/plugins/`
+   and enable it instead.
 
 3. Make sure that the install is complete.
 
@@ -74,6 +78,9 @@ Make sure that these items are ready before you start:
 - `pi` on `PATH`, or a path in the `pi_path` argument.
 - A pi provider with valid credentials.
 - Python 3.10 or later. The plugin needs no third-party Python package.
+
+Windows has code paths for process groups, but no automated test covers it
+yet. Linux and macOS are tested.
 
 Make sure that the provider answers:
 

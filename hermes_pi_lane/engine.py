@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -33,12 +34,15 @@ from . import config, protocol
 from .errors import (
     CommandRejected,
     CommandTimeout,
-    LaneBusy,
     LaneDead,
     ProtocolError,
 )
 
 _IS_WINDOWS = os.name == "nt"
+
+# Extension UI records that expect an answer. pi also sends one-way notices
+# (notify, setStatus, setWidget, setTitle), which need no response.
+DIALOG_METHODS = ("select", "confirm", "input", "editor")
 
 # A lane log holds the full run, so it can hold whatever a tool printed. These
 # patterns catch the common token shapes before the record reaches disk. The
@@ -84,7 +88,9 @@ def _redact_obj(obj):
 
 
 def new_lane_id() -> str:
-    return "pi-" + uuid.uuid4().hex[:8]
+    # The full uuid: a short prefix can collide, and two lanes would then share
+    # a log file and a ledger key.
+    return "pi-" + uuid.uuid4().hex
 
 
 def _cap(text: str, limit: int = config.MAX_RETURN_CHARS) -> str:
@@ -238,9 +244,11 @@ class Lane:
 
         self.proc: subprocess.Popen | None = None
         self.pid: int = 0
+        self.pgid: int = 0
         self.started_at: str = _now()
 
-        self._write_lock = threading.Lock()
+        self._write_q: queue.Queue = queue.Queue(maxsize=64)
+        self._writer: threading.Thread | None = None
         self._cond = threading.Condition()
         self._pending: dict[str, threading.Event] = {}
         self._pending_commands: dict[str, str] = {}
@@ -262,12 +270,19 @@ class Lane:
         self.dead = False
         self.dead_reason: str | None = None
         self.last_aborted = False
+        self.last_stop_reason: str | None = None
+        self.last_error_message: str | None = None
         self.tool_calls = 0
         self.last_tool: str | None = None
         self.last_error: str | None = None
         self.tokens = {"input": 0, "output": 0, "total": 0, "cache_read": 0, "cost": 0.0}
         self._text_parts: list[str] = []
+        self._text_chars = 0
         self._last_text = ""
+        self._base_tokens: dict = {}
+        self._base_tool_calls = 0
+        self._log_bytes = 0
+        self._log_capped = False
 
         self.events: deque = deque(maxlen=config.EVENT_RING)
         self.dialogs: deque = deque(maxlen=50)
@@ -284,9 +299,14 @@ class Lane:
             try:
                 os.makedirs(os.path.dirname(self.log_path), mode=0o700, exist_ok=True)
                 # 0600: the log holds the full run, which can include tool output.
-                descriptor = os.open(
-                    self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
-                )
+                # O_NOFOLLOW refuses a pre-planted symlink; fchmod corrects a
+                # wider mode on a file that already exists.
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                descriptor = os.open(self.log_path, flags, 0o600)
+                try:
+                    os.fchmod(descriptor, 0o600)
+                except (AttributeError, OSError):
+                    pass
                 self._log = os.fdopen(descriptor, "ab", buffering=0)
             except OSError:
                 self._log = None
@@ -312,6 +332,17 @@ class Lane:
                 cwd=self.spec.cwd,
             ) from exc
         self.pid = self.proc.pid
+        # With start_new_session the child is its own group leader, so the
+        # group id is the pid and stays valid after the leader is reaped.
+        if not _IS_WINDOWS:
+            try:
+                self.pgid = os.getpgid(self.pid)
+            except OSError:
+                self.pgid = self.pid
+        self._writer = threading.Thread(
+            target=self._write_loop, name=f"{self.lane_id}-in", daemon=True
+        )
+        self._writer.start()
         self._reader = threading.Thread(
             target=self._read_stdout, name=f"{self.lane_id}-out", daemon=True
         )
@@ -339,26 +370,66 @@ class Lane:
             self._counter += 1
             return f"{self.lane_id}-{self._counter}"
 
-    def _write(self, obj: dict) -> None:
-        data = protocol.encode(obj)
-        with self._write_lock:
-            proc = self.proc
-            if proc is None or proc.stdin is None or proc.stdin.closed:
-                raise LaneDead(
-                    f"Lane {self.lane_id} has no open stdin.",
-                    fix="Start a new lane, or resume the session with pi_delegate.",
-                    lane=self.lane_id,
-                )
+    def _write(self, obj: dict, timeout: float | None = None, wait: bool = True) -> None:
+        """Queue one command for the writer thread.
+
+        The write happens off the caller's thread. A child that stops reading
+        stdin fills the pipe, and a direct write would then block the caller
+        while it held the lock, so an abort could never reach the child.
+        """
+        payload = protocol.encode(obj)
+        done = threading.Event()
+        errors: list = []
+        try:
+            self._write_q.put_nowait((payload, done, errors))
+        except queue.Full:
+            raise LaneDead(
+                f"Lane {self.lane_id} has a full command queue.",
+                fix="The pi child stopped reading stdin. Start a new lane.",
+                lane=self.lane_id,
+            )
+        if not wait:
+            return
+        limit = 30.0 if timeout is None else timeout
+        if not done.wait(limit):
+            self._mark_dead(f"stdin write blocked for {limit:.0f} s")
+            self.kill()
+            raise LaneDead(
+                f"Lane {self.lane_id} stopped reading commands.",
+                fix="The child is stuck or gone. Start a new lane, or resume the session.",
+                lane=self.lane_id,
+            )
+        if errors:
+            exc = errors[0]
+            self._mark_dead(f"stdin write failed: {exc}")
+            raise LaneDead(
+                f"Lane {self.lane_id} lost its stdin.",
+                fix="The pi child exited. Start a new lane, or resume the session with pi_delegate.",
+                lane=self.lane_id,
+            ) from exc
+
+    def _write_loop(self) -> None:
+        while True:
+            item = self._write_q.get()
+            if item is None:
+                proc = self.proc
+                if proc is not None and proc.stdin is not None and not proc.stdin.closed:
+                    try:
+                        proc.stdin.close()
+                    except (OSError, ValueError):
+                        pass
+                return
+            payload, done, errors = item
             try:
-                proc.stdin.write(data)
+                proc = self.proc
+                if proc is None or proc.stdin is None or proc.stdin.closed:
+                    raise ValueError("stdin is closed")
+                proc.stdin.write(payload)
                 proc.stdin.flush()
-            except (BrokenPipeError, OSError) as exc:
-                self._mark_dead(f"stdin write failed: {exc}")
-                raise LaneDead(
-                    f"Lane {self.lane_id} lost its stdin.",
-                    fix="The pi child exited. Start a new lane, or resume the session with pi_delegate.",
-                    lane=self.lane_id,
-                ) from exc
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                errors.append(exc)
+            finally:
+                done.set()
 
     def command(self, obj: dict, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
         """Send one command and return its response data, matched by id."""
@@ -380,7 +451,7 @@ class Lane:
             self._pending_commands[command_id] = command_name
             self._results.pop(command_id, None)
         try:
-            self._write(payload)
+            self._write(payload, timeout=timeout)
             if not event.wait(timeout):
                 raise CommandTimeout(
                     f"pi did not answer the {command_name!r} command within {timeout:.0f} s.",
@@ -462,9 +533,14 @@ class Lane:
         if proc is None or proc.stderr is None:
             return
         try:
-            for raw in iter(proc.stderr.readline, b""):
+            while True:
+                # A bounded read keeps one LF-free line from growing in memory.
+                raw = proc.stderr.readline(8192)
+                if not raw:
+                    break
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                 if line:
+                    line = line[: config.STDERR_LINE_CHARS]
                     # stderr can carry a token from a failing command.
                     self.stderr_tail.append(
                         redact(line.encode("utf-8", "replace")).decode("utf-8", "replace")
@@ -484,21 +560,19 @@ class Lane:
             if not self.dead:
                 self.dead = True
                 self.dead_reason = reason
+            self._pending_runs = 0
             self._cond.notify_all()
         with self._pending_lock:
             for event in self._pending.values():
                 event.set()
-        # The read loop is finished, so nothing else can write these.
+        # Let the writer thread finish and close the log. The pipes are closed
+        # by stop(), after the threads are joined: closing a stream that
+        # another thread is blocked in deadlocks on its buffer lock.
+        try:
+            self._write_q.put_nowait(None)
+        except queue.Full:
+            pass
         self.close_log()
-        for stream in (
-            self.proc.stdout if self.proc is not None else None,
-            self.proc.stderr if self.proc is not None else None,
-        ):
-            try:
-                if stream is not None:
-                    stream.close()
-            except (OSError, ValueError):
-                pass
 
     def _handle(self, record: dict) -> None:
         kind = record.get("type")
@@ -536,6 +610,11 @@ class Lane:
     def _answer_dialog(self, record: dict) -> None:
         dialog_id = record.get("id")
         method = record.get("method") or record.get("kind") or "unknown"
+        if method not in DIALOG_METHODS:
+            # pi also sends one-way notices (notify, setStatus, setWidget).
+            # They need no answer and must not count as cancelled dialogs.
+            self._record_event({"type": "lane_ui_notice", "method": method})
+            return
         with self._cond:
             self.dialogs.append({"at": _now(), "method": method, "id": dialog_id})
             self._cond.notify_all()
@@ -545,7 +624,8 @@ class Lane:
                     "type": "extension_ui_response",
                     "id": dialog_id,
                     "cancelled": True,
-                }
+                },
+                wait=False,
             )
         except LaneDead:
             return
@@ -564,15 +644,22 @@ class Lane:
             if kind == "agent_start":
                 self.run_gen += 1
                 self._text_parts = []
+                self._text_chars = 0
                 self._last_text = ""
                 self.last_aborted = False
+                self.last_stop_reason = None
+                self.last_error_message = None
                 self._pending_runs = max(0, self._pending_runs - 1)
             elif kind == "message_update":
                 delta = record.get("assistantMessageEvent")
                 if isinstance(delta, dict) and delta.get("type") == "text_delta":
                     text = delta.get("delta")
                     if isinstance(text, str):
-                        self._text_parts.append(text)
+                        # A child can stream without limit. Keep the fallback
+                        # bounded; message_end still supplies the full text.
+                        if self._text_chars < config.MAX_BUFFERED_TEXT_CHARS:
+                            self._text_parts.append(text)
+                            self._text_chars += len(text)
                         summary["delta_chars"] = len(text)
             elif kind == "message_end":
                 message = record.get("message")
@@ -581,10 +668,20 @@ class Lane:
                         authoritative = _message_text(message)
                         if authoritative is not None:
                             self._last_text = authoritative
+                        # pi reports a provider failure on the message, not as
+                        # a command error. Without this, a 401 reads as ok.
+                        stop_reason = message.get("stopReason")
+                        if isinstance(stop_reason, str):
+                            self.last_stop_reason = stop_reason
+                        error_message = message.get("errorMessage")
+                        if isinstance(error_message, str) and error_message:
+                            self.last_error_message = error_message[:2000]
                         usage = _collect_usage(message)
                         for key in self.tokens:
                             self.tokens[key] += usage.get(key, 0)
                         summary["tokens"] = usage.get("total", 0)
+                        if stop_reason:
+                            summary["stop_reason"] = stop_reason
             elif kind == "tool_execution_start":
                 self.tool_calls += 1
                 self.last_tool = record.get("toolName") or record.get("name") or "tool"
@@ -596,6 +693,9 @@ class Lane:
             elif kind == "agent_settled":
                 self.settled_gen = max(self.run_gen, self.settled_gen)
                 self.last_aborted = bool(record.get("aborted"))
+                # A prompt that was admitted but never started must not leave
+                # the lane looking busy forever.
+                self._pending_runs = 0
                 if self._text_parts and not self._last_text:
                     self._last_text = "".join(self._text_parts)
                 summary["aborted"] = self.last_aborted
@@ -608,7 +708,7 @@ class Lane:
 
     def _log_raw(self, line: bytes, kind: str = "record") -> None:
         log = self._log
-        if log is None:
+        if log is None or self._log_capped:
             return
         if kind == "record":
             payload = redact(line)
@@ -620,8 +720,21 @@ class Lane:
                 "raw": line.decode("utf-8", "replace")[:4000],
             }
             payload = protocol.encode(_redact_obj(wrapper))[:-1]
+        record = payload + b"\n"
+        if self._log_bytes + len(record) > config.MAX_LOG_BYTES:
+            # A child that loops output must not fill the disk.
+            self._log_capped = True
+            marker = protocol.encode(
+                {"type": "lane_log_truncated", "limit_bytes": config.MAX_LOG_BYTES}
+            )[:-1]
+            try:
+                log.write(marker + b"\n")
+            except OSError:
+                self._log = None
+            return
+        self._log_bytes += len(record)
         try:
-            log.write(payload + b"\n")
+            log.write(record)
         except OSError:
             self._log = None
 
@@ -638,6 +751,7 @@ class Lane:
         with self._cond:
             self.dead = True
             self.dead_reason = reason
+            self._pending_runs = 0
             self._cond.notify_all()
         with self._pending_lock:
             for event in self._pending.values():
@@ -679,6 +793,8 @@ class Lane:
 
     def begin_run(self) -> int:
         with self._cond:
+            self._base_tokens = dict(self.tokens)
+            self._base_tool_calls = self.tool_calls
             return self.run_gen
 
     def wait_run(self, generation: int, timeout: float) -> dict:
@@ -706,13 +822,21 @@ class Lane:
             return self._settle_result(True, None)
 
     def _settle_result(self, settled: bool, reason: str | None) -> dict:
+        run_tokens = {
+            key: self.tokens.get(key, 0) - self._base_tokens.get(key, 0)
+            for key in self.tokens
+        }
         return {
             "settled": settled,
             "reason": reason,
             "aborted": self.last_aborted,
+            "stop_reason": self.last_stop_reason,
+            "error_message": self.last_error_message,
             "text": _cap(self._last_text),
             "tokens": dict(self.tokens),
+            "tokens_run": run_tokens,
             "tool_calls": self.tool_calls,
+            "tool_calls_run": self.tool_calls - self._base_tool_calls,
             "dead": self.dead,
             "dead_reason": self.dead_reason,
         }
@@ -742,7 +866,7 @@ class Lane:
                 state = "dead"
             elif self.starting:
                 state = "starting"
-            elif self.run_gen > self.settled_gen:
+            elif self.run_gen > self.settled_gen or self._pending_runs:
                 state = "running"
             else:
                 state = "idle"
@@ -775,12 +899,20 @@ class Lane:
             }
 
     def close_input(self) -> None:
-        proc = self.proc
-        if proc is not None and proc.stdin is not None and not proc.stdin.closed:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+        """Ask the writer thread to close stdin, then let it drain.
+
+        Never close the pipe from another thread: a close() racing a blocked
+        write deadlocks on the buffer's internal lock.
+        """
+        try:
+            self._write_q.put_nowait(None)
+        except queue.Full:
+            proc = self.proc
+            if proc is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
 
     def terminate(self) -> None:
         if self.proc is None:
@@ -791,45 +923,81 @@ class Lane:
         _kill_tree(self.pid, 15)
 
     def kill(self) -> None:
+        try:
+            self._write_q.put_nowait(None)
+        except queue.Full:
+            pass
         if self.proc is None:
             self.close_log()
             return
         _kill_tree(self.pid, 9)
         self.close_log()
 
+    def _reap_group(self, hard: bool) -> None:
+        """Signal the whole process group, including children pi left behind.
+
+        A background child keeps the inherited pipes open, so the reader
+        threads never see EOF. Signalling the group is what actually ends it.
+        """
+        if _IS_WINDOWS or not self.pgid:
+            return
+        try:
+            os.killpg(self.pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        for sig in ((9,) if hard else (15, 9)):
+            try:
+                os.killpg(self.pgid, sig)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(0.2)
+
+    def _join_threads(self) -> None:
+        me = threading.current_thread()
+        for thread in (self._writer, self._reader, self._stderr_reader):
+            if thread is not None and thread is not me and thread.is_alive():
+                thread.join(timeout=2.0)
+
+    def close_pipes(self) -> None:
+        if self.proc is None:
+            return
+        for stream in (self.proc.stdout, self.proc.stderr, self.proc.stdin):
+            try:
+                if stream is not None and not stream.closed:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
+
     def stop(self, grace: float = config.STOP_GRACE_S) -> dict:
-        """Orderly shutdown: close stdin, wait, then kill the group."""
+        """Orderly shutdown: close stdin, wait, then clear the process group."""
         if self.proc is None:
             self.close_log()
             return {"stopped": True, "exit_code": None}
         self.close_input()
+        forced = False
+        killed = False
+        code = None
         try:
             code = self.proc.wait(timeout=grace)
-            self.close_log()
-            return {"stopped": True, "exit_code": code, "forced": False}
         except subprocess.TimeoutExpired:
-            pass
-        self.terminate()
-        try:
-            code = self.proc.wait(timeout=config.TERM_GRACE_S)
-            self.close_log()
-            return {"stopped": True, "exit_code": code, "forced": True}
-        except subprocess.TimeoutExpired:
-            pass
-        self.kill()
-        try:
-            code = self.proc.wait(timeout=config.TERM_GRACE_S)
-        except subprocess.TimeoutExpired:
-            code = None
+            forced = True
+            self.terminate()
+            try:
+                code = self.proc.wait(timeout=config.TERM_GRACE_S)
+            except subprocess.TimeoutExpired:
+                killed = True
+                self.kill()
+                try:
+                    code = self.proc.wait(timeout=config.TERM_GRACE_S)
+                except subprocess.TimeoutExpired:
+                    code = None
+        # Even when the direct child exited on its own, it may have left a
+        # background child that still holds the pipes.
+        self._reap_group(forced or killed)
+        self._join_threads()
+        self.close_pipes()
         self.close_log()
-        return {"stopped": True, "exit_code": code, "forced": True, "killed": True}
-
-
-def require_idle(lane: Lane) -> None:
-    if lane.is_running():
-        raise LaneBusy(
-            f"Lane {lane.lane_id} is mid-run.",
-            fix="Use action=steer or action=follow_up to talk to a running lane, "
-                "or action=wait to block until it settles.",
-            lane=lane.lane_id,
-        )
+        result = {"stopped": True, "exit_code": code, "forced": forced}
+        if killed:
+            result["killed"] = True
+        return result

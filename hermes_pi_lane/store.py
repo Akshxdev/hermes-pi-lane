@@ -112,6 +112,9 @@ class LaneStore:
             self._orphans = alive
             return [dict(entry) for entry in alive.values()]
 
+    def _orphan_session_key(self, entry: dict) -> str | None:
+        return self.session_key(entry.get("cwd") or "", entry.get("session_id"))
+
     def _release_dead_sessions(self) -> None:
         """Free a session key whose holder has died.
 
@@ -143,14 +146,31 @@ class LaneStore:
                     lane_ids=[lane.lane_id for lane in live],
                 )
             if key and key in self._sessions:
-                holder = self._sessions[key]
-                raise SessionLocked(
-                    f"The session {spec.session_id!r} is already open in lane {holder!r}.",
-                    fix="Two pi processes must not write one session file. Reuse that lane, "
-                        "or start this one with a different session_id.",
-                    lane=holder,
-                    session_id=spec.session_id,
-                )
+                holder_id = self._sessions[key]
+                holder = self._lanes.get(holder_id)
+                if holder is None or holder.dead:
+                    self._sessions.pop(key, None)
+                else:
+                    raise SessionLocked(
+                        f"The session {spec.session_id!r} is already open in lane {holder_id!r}.",
+                        fix="Two pi processes must not write one session file. Reuse that lane, "
+                            "or start this one with a different session_id.",
+                        lane=holder_id,
+                        session_id=spec.session_id,
+                    )
+            if key:
+                # A live orphan holds the session too, and it may belong to an
+                # earlier Hermes process. The in-memory map cannot see that.
+                for orphan in self._orphans.values():
+                    if self._orphan_session_key(orphan) == key:
+                        raise SessionLocked(
+                            f"The session {spec.session_id!r} is held by an orphan lane "
+                            f"{orphan.get('lane_id')!r}.",
+                            fix="Stop that lane id, then start again. Two pi processes "
+                                "must not write one session file.",
+                            lane=orphan.get("lane_id"),
+                            session_id=spec.session_id,
+                        )
             lane_id = new_lane_id()
             lane = Lane(lane_id, spec, str(self.log_dir / f"{lane_id}.jsonl"))
             self._lanes[lane_id] = lane
@@ -215,6 +235,14 @@ class LaneStore:
         results = []
         for lane_id in lane_ids:
             try:
+                lane = self.get(lane_id)
+                if lane.is_running():
+                    # Closing stdin ends pi at once, so abort first and give the
+                    # turn a moment to land before the shutdown.
+                    try:
+                        lane.abort(timeout=5)
+                    except Exception:
+                        pass
                 results.append({"lane_id": lane_id, **self.stop(lane_id)})
             except Exception as exc:  # never let one lane block the rest
                 results.append({"lane_id": lane_id, "stopped": False, "error": str(exc)})
