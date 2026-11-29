@@ -180,3 +180,37 @@ def test_a_second_prompt_during_a_run_is_refused(
         assert "steer" in second["fix"]
     finally:
         tools_module.pi_lane({"action": "stop", "lane_id": lane_id})
+
+
+def test_string_false_does_not_enable_trust(tools_module, tmp_path):
+    spec = tools_module._spec_from_args(
+        {"cwd": str(tmp_path), "trust": "false"}, purpose="delegate"
+    )
+    assert spec.trust is False
+    argv = spec.argv("/usr/bin/pi")
+    assert "--no-approve" in argv
+    assert "--approve" not in argv
+
+
+def test_string_true_enables_trust(tools_module, tmp_path):
+    spec = tools_module._spec_from_args(
+        {"cwd": str(tmp_path), "trust": "true"}, purpose="delegate"
+    )
+    assert spec.trust is True
+    assert "--approve" in spec.argv("/usr/bin/pi")
+
+
+def test_a_bad_boolean_is_refused(tools_module, tmp_path):
+    with pytest.raises(Exception) as caught:
+        tools_module._spec_from_args(
+            {"cwd": str(tmp_path), "trust": "maybe"}, purpose="delegate"
+        )
+    assert getattr(caught.value, "code", "") == "bad_argument"
+
+
+def test_an_unknown_thinking_level_is_refused(tools_module, tmp_path):
+    with pytest.raises(Exception) as caught:
+        tools_module._spec_from_args(
+            {"cwd": str(tmp_path), "thinking": "turbo"}, purpose="delegate"
+        )
+    assert getattr(caught.value, "code", "") == "bad_argument"

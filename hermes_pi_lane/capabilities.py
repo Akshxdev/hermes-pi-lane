@@ -9,7 +9,6 @@ command.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -39,10 +38,20 @@ INSTALL_FIX = (
 
 
 def find_pi(explicit: str | None = None) -> str:
-    """Return the path to the pi executable, or raise PiNotFound."""
+    """Return a resolved, executable path to pi, or raise PiNotFound."""
     if explicit:
-        if os.path.isfile(explicit) or shutil.which(explicit):
-            return explicit
+        candidate = os.path.expanduser(explicit)
+        if os.path.isfile(candidate):
+            if not os.access(candidate, os.X_OK):
+                raise PiNotFound(
+                    f"The file at {candidate!r} is not executable.",
+                    fix=f"Run `chmod +x {candidate}` and retry.",
+                    path=candidate,
+                )
+            return candidate
+        resolved = shutil.which(candidate)
+        if resolved:
+            return resolved
         raise PiNotFound(
             f"pi was not found at the given path: {explicit!r}.",
             fix=INSTALL_FIX,
@@ -100,27 +109,6 @@ def read_version(pi_path: str, timeout: float = config.PI_PROBE_TIMEOUT_S) -> st
     with _cache_lock:
         _cache[key] = (stamp, text)
     return text
-
-
-def check_auth(pi_path: str, provider: str | None = None, timeout: float = config.PI_PROBE_TIMEOUT_S) -> dict:
-    """Ask pi whether a provider is ready. Returns a small dict, never raises."""
-    args = [pi_path, "auth", "check", "--json"]
-    if provider:
-        args.extend(["--provider", provider])
-    try:
-        proc = subprocess.run(
-            args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {"status": "unknown", "error": str(exc)}
-    raw = (proc.stdout or "").strip()
-    try:
-        payload = json.loads(raw) if raw else {}
-    except ValueError:
-        payload = {"status": "unknown", "raw": raw[:400]}
-    if proc.returncode not in (0, 1, 2) and not payload:
-        payload.setdefault("status", "unknown")
-    return payload
 
 
 def probe(pi_path: str | None = None) -> dict:

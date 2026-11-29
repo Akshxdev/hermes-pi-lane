@@ -128,15 +128,46 @@ def _pi_info(pi_path: str | None) -> tuple[dict, list]:
     return info, list(info.get("warnings") or [])
 
 
+def _bool_arg(args: dict, name: str, default: bool = False) -> bool:
+    """Read a boolean strictly.
+
+    ``bool("false")`` is True, so a model that sends the string "false" would
+    otherwise turn the trust guard on.
+    """
+    value = args.get(name, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes"):
+            return True
+        if lowered in ("false", "0", "no", ""):
+            return False
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise BadArgument(
+        f"The {name!r} argument must be a boolean.",
+        fix="Pass true or false.",
+        argument=name,
+    )
+
+
 def _spec_from_args(args: dict, *, purpose: str) -> LaneSpec:
+    thinking = _text_arg(args, "thinking")
+    if thinking is not None and thinking not in THINKING:
+        raise BadArgument(
+            f"Unknown thinking level {thinking!r}.",
+            fix=f"Use one of: {', '.join(THINKING)}.",
+            argument="thinking",
+        )
     return LaneSpec(
         cwd=_cwd_arg(args),
         session_id=_text_arg(args, "session_id"),
         model=_text_arg(args, "model"),
         provider=_text_arg(args, "provider"),
-        thinking=_text_arg(args, "thinking"),
+        thinking=thinking,
         tools=_text_arg(args, "tools") or config.DEFAULT_TOOLS,
-        trust=bool(args.get("trust", False)),
+        trust=_bool_arg(args, "trust"),
         pi_path=_text_arg(args, "pi_path"),
         purpose=purpose,
     )
@@ -160,7 +191,13 @@ def _error_payload(exc: BaseException) -> dict:
 def pi_delegate(args: dict) -> str:
     session_id: str | None = None
     try:
-        prompt = _text_arg(args, "prompt", required=True)
+        prompt = _text_arg(args, "prompt", required=True) or ""
+        if not prompt.strip():
+            raise BadArgument(
+                "The 'prompt' argument is empty.",
+                fix="Pass the task for pi.",
+                argument="prompt",
+            )
         # Choose the id before anything can fail. A bad path, a missing binary
         # or a locked session then still hands back the handle to resume with.
         session_id = _text_arg(args, "session_id") or f"pi-{uuid.uuid4().hex[:8]}"
@@ -175,14 +212,22 @@ def pi_delegate(args: dict) -> str:
         info, warnings = _pi_info(args.get("pi_path"))
         store = _store()
         started = time.monotonic()
-        lane = store.start(spec)
+        deadline = started + budget
+
+        def remaining(floor: float = 1.0) -> float:
+            """Time left in the one budget that covers every step."""
+            return max(floor, deadline - time.monotonic())
+
+        lane = store.start(
+            spec, start_timeout=min(config.QUERY_TIMEOUT_S, remaining())
+        )
         settled = False
         aborted = False
         outcome: dict = {"settled": False, "reason": "error"}
         try:
             generation = lane.begin_run()
-            lane.prompt(prompt)
-            outcome = lane.wait_run(generation, budget)
+            lane.prompt(prompt, timeout=min(config.PROMPT_TIMEOUT_S, remaining()))
+            outcome = lane.wait_run(generation, max(0.0, deadline - time.monotonic()))
             settled = bool(outcome.get("settled"))
             aborted = bool(outcome.get("aborted"))
             if not settled:
@@ -523,7 +568,16 @@ def register_tools(ctx) -> None:
     global _STORE
     data_dir = _data_dir(ctx)
     with _STORE_LOCK:
-        _STORE = LaneStore(data_dir)
+        previous = _STORE
+    if previous is not None:
+        # A reload must not orphan the lanes the old store owned.
+        try:
+            previous.stop_all()
+        except Exception as exc:  # never block registration on cleanup
+            logger.warning("hermes-pi-lane: could not stop the previous store (%s)", exc)
+    store = LaneStore(data_dir)
+    with _STORE_LOCK:
+        _STORE = store
     ctx.register_tool(
         name="pi_delegate",
         toolset="pi",

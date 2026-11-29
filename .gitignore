@@ -10,7 +10,7 @@
 !/.github/
 !/.editorconfig
 !/plugin.yaml
-!/pyproject.toml
+!/pytest.ini
 !/assets/
 !/README.md
 !/LICENSE

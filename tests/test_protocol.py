@@ -53,3 +53,21 @@ def test_encode_is_one_line_with_a_trailing_lf(protocol):
     data = protocol.encode({"type": "get_state"})
     assert data.endswith(b"\n")
     assert data.count(b"\n") == 1
+
+
+def test_an_oversized_line_is_discarded_whole(protocol, monkeypatch):
+    monkeypatch.setattr(protocol.config, "MAX_LINE_BYTES", 32)
+    splitter = protocol.LineSplitter()
+    assert splitter.feed(b'{"a":"' + b"x" * 100) == []
+    assert splitter.take_overflow() is True
+    # The tail of the huge line must not come back as a record of its own.
+    out = splitter.feed(b'end"}\n{"b":2}\n')
+    assert [json.loads(line) for line in out] == [{"b": 2}]
+    assert splitter.take_overflow() is False
+
+
+def test_overflow_finish_drops_the_partial(protocol, monkeypatch):
+    monkeypatch.setattr(protocol.config, "MAX_LINE_BYTES", 16)
+    splitter = protocol.LineSplitter()
+    splitter.feed(b'{"a":"' + b"y" * 40)
+    assert splitter.finish() is None

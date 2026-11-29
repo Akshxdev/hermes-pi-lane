@@ -162,3 +162,82 @@ def test_stop_is_orderly(engine, fake_pi, tmp_path, monkeypatch):
     assert result["stopped"] is True
     assert result.get("forced") is False
     assert result["exit_code"] == 0
+
+
+def test_wait_idle_returns_at_once_on_a_fresh_lane(engine, fake_pi, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    lane = make_lane(engine, fake_pi, tmp_path)
+    try:
+        started = time.monotonic()
+        result = lane.wait_idle(10)
+        assert result["settled"] is True
+        assert time.monotonic() - started < 1.0
+    finally:
+        lane.stop()
+
+
+def test_command_on_a_dead_lane_raises_at_once(engine, fake_pi, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    lane = make_lane(engine, fake_pi, tmp_path)
+    lane.kill()
+    deadline = time.time() + 5
+    while not lane.dead and time.time() < deadline:
+        time.sleep(0.01)
+    started = time.monotonic()
+    with pytest.raises(Exception) as caught:
+        lane.command({"type": "get_state"}, timeout=20)
+    assert getattr(caught.value, "code", "") == "lane_dead"
+    assert time.monotonic() - started < 2.0
+
+
+def test_a_new_run_clears_the_previous_text(engine, fake_pi, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    lane = make_lane(engine, fake_pi, tmp_path)
+    try:
+        generation = lane.begin_run()
+        lane.prompt("go")
+        first = lane.wait_run(generation, 10)
+        assert first["text"] == "FAKE_OK"
+        # A second run that dies before message_end must not report run one.
+        lane._record_event({"type": "agent_start"})
+        lane._record_event({"type": "agent_settled", "aborted": False})
+        assert lane._settle_result(True, None)["text"] == ""
+    finally:
+        lane.stop()
+
+
+def test_redaction_catches_a_secret_inside_nested_json(engine):
+    record = {"type": "message_end", "message": {"content": '{"api_key": "abcd1234efgh5678"}'}}
+    out = engine._redact_obj(record)
+    assert "abcd1234efgh5678" not in out["message"]["content"]
+    assert "[redacted]" in out["message"]["content"]
+
+
+def test_a_logged_event_never_holds_the_raw_token(engine, fake_pi, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    secret = "sk-abcdef0123456789abcdef"
+    lane = make_lane(engine, fake_pi, tmp_path)
+    log_path = tmp_path / "lane.jsonl"
+    lane.log_path = str(log_path)
+    lane._log = open(log_path, "ab", buffering=0)
+    try:
+        lane._record_event({"type": "tool_execution_end", "output": f'{{"token": "{secret}"}}'})
+    finally:
+        lane.close_log()
+        lane.stop()
+    assert secret.encode() not in log_path.read_bytes()
+    assert b"[redacted]" in log_path.read_bytes()
+
+
+def test_stop_closes_the_log(engine, fake_pi, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    lane = make_lane(engine, fake_pi, tmp_path)
+    lane.stop()
+    assert lane._log is None
+
+
+def test_pi_path_of_a_bare_name_resolves(capabilities, fake_pi, monkeypatch):
+    monkeypatch.setenv("PATH", os.path.dirname(fake_pi) + os.pathsep + "/usr/bin:/bin")
+    resolved = capabilities.find_pi("pi")
+    assert resolved != "pi"
+    assert os.path.isfile(resolved)

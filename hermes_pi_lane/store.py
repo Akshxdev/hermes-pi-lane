@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from . import config
-from .engine import Lane, LaneSpec, new_lane_id, pid_is_alive
+from .engine import Lane, LaneSpec, _kill_tree, new_lane_id, pid_is_alive
 from .errors import LaneLimitReached, LaneNotFound, SessionLocked
 
 
@@ -49,17 +49,23 @@ class LaneStore:
 
     def _load(self) -> None:
         data = self._read_ledger()
-        lanes = data.get("lanes")
-        if not isinstance(lanes, dict):
-            return
-        for lane_id, entry in lanes.items():
-            if not isinstance(entry, dict):
-                continue
+        # Read both blocks. A live process can sit in either one after a
+        # restart, and reading only "lanes" erased the orphans on the next run.
+        candidates: dict[str, dict] = {}
+        for block_name in ("orphans", "lanes"):
+            block = data.get(block_name)
+            if isinstance(block, dict):
+                for lane_id, entry in block.items():
+                    if isinstance(entry, dict):
+                        candidates[lane_id] = entry
+        for lane_id, entry in candidates.items():
             pid = entry.get("pid")
             if isinstance(pid, int) and pid_is_alive(pid):
                 self._orphans[lane_id] = entry
 
     def _persist(self) -> None:
+        # One lock for the snapshot, the temp file and the rename. A fixed
+        # temp name let two writers clobber each other.
         with self._lock:
             payload = {
                 "version": 1,
@@ -69,13 +75,18 @@ class LaneStore:
                 },
                 "orphans": dict(self._orphans),
             }
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.ledger_path.with_suffix(".tmp")
-        try:
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            os.replace(tmp, self.ledger_path)
-        except OSError:
-            pass
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.ledger_path.with_name(
+                f".{self.ledger_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                os.replace(tmp, self.ledger_path)
+            except OSError:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     @staticmethod
     def _entry(lane: Lane) -> dict:
@@ -92,35 +103,40 @@ class LaneStore:
 
     def orphans(self) -> list:
         with self._lock:
-            return [dict(entry) for entry in self._orphans.values()]
+            # Re-check each pid. An orphan can exit between two status calls.
+            alive = {
+                lane_id: entry
+                for lane_id, entry in self._orphans.items()
+                if isinstance(entry.get("pid"), int) and pid_is_alive(entry["pid"])
+            }
+            self._orphans = alive
+            return [dict(entry) for entry in alive.values()]
 
-    def drop_orphan(self, lane_id: str, force: bool = False) -> dict:
-        """Forget an orphan, optionally killing a tree that is still alive."""
-        with self._lock:
-            entry = self._orphans.pop(lane_id, None)
-            if entry is None:
-                raise LaneNotFound(
-                    f"There is no orphan lane with id {lane_id!r}.",
-                    fix="Call pi_lane with action=status to list the known lanes.",
-                    lane=lane_id,
-                )
-            pid = entry.get("pid")
-            killed = False
-            if force and isinstance(pid, int) and pid_is_alive(pid):
-                from .engine import _kill_tree
+    def _release_dead_sessions(self) -> None:
+        """Free a session key whose holder has died.
 
-                _kill_tree(pid, 9)
-                killed = True
-        self._persist()
-        return {"dropped": lane_id, "killed": killed, "pid": pid}
+        Without this, a crashed lane keeps its (cwd, session id) lock for the
+        life of the process, and the documented resume path is refused.
+        """
+        for key, holder in list(self._sessions.items()):
+            lane = self._lanes.get(holder)
+            if lane is None or lane.dead:
+                self._sessions.pop(key, None)
 
     # ------------------------------------------------------------------- lanes
 
-    def start(self, spec: LaneSpec) -> Lane:
+    def start(self, spec: LaneSpec, start_timeout: float = config.QUERY_TIMEOUT_S) -> Lane:
         key = self.session_key(spec.cwd, spec.session_id)
         with self._lock:
-            live = [lane for lane in self._lanes.values() if not lane.dead]
-            if len(live) >= config.MAX_LANES:
+            self._release_dead_sessions()
+            # The cap is on long-lived lanes. A synchronous delegation must not
+            # be starved by four open lanes.
+            live = [
+                lane
+                for lane in self._lanes.values()
+                if not lane.dead and lane.spec.purpose == "lane"
+            ]
+            if spec.purpose == "lane" and len(live) >= config.MAX_LANES:
                 raise LaneLimitReached(
                     f"There are already {len(live)} live lanes. The limit is {config.MAX_LANES}.",
                     fix="Stop a lane with pi_lane action=stop, or reuse an open lane.",
@@ -141,13 +157,19 @@ class LaneStore:
             if key:
                 self._sessions[key] = lane_id
         try:
-            lane.start()
+            lane.start(start_timeout)
         except Exception:
             with self._lock:
                 self._lanes.pop(lane_id, None)
                 if key:
                     self._sessions.pop(key, None)
             lane.kill()
+            # Reap the child. A failed start must not leave a zombie behind.
+            try:
+                if lane.proc is not None:
+                    lane.proc.wait(timeout=5)
+            except Exception:
+                pass
             raise
         self._persist()
         return lane
@@ -165,6 +187,18 @@ class LaneStore:
         return lane
 
     def stop(self, lane_id: str, grace: float = config.STOP_GRACE_S) -> dict:
+        with self._lock:
+            if lane_id not in self._lanes and lane_id in self._orphans:
+                # An orphan is a lane from an older run. The only useful
+                # action is to end its process and forget it.
+                entry = self._orphans.pop(lane_id)
+                pid = entry.get("pid")
+                killed = False
+                if isinstance(pid, int) and pid_is_alive(pid):
+                    _kill_tree(pid, 9)
+                    killed = True
+                self._persist()
+                return {"stopped": True, "orphan": True, "killed": killed, "pid": pid}
         lane = self.get(lane_id)
         result = lane.stop(grace)
         with self._lock:
@@ -188,6 +222,8 @@ class LaneStore:
 
     def snapshots(self) -> list:
         with self._lock:
+            # A dead lane must not keep a session key while status is read.
+            self._release_dead_sessions()
             lanes = list(self._lanes.values())
         return [lane.snapshot() for lane in lanes]
 
