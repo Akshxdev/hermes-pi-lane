@@ -57,7 +57,7 @@ One long-lived pi child in RPC mode. One action per call.
 | `wait` | `lane_id` | Blocks until the run settles, up to `timeout_s`. |
 | `status` | optional `lane_id` | One lane, or every lane plus orphans. |
 | `logs` | `lane_id` | Recent events, the log path, the stderr tail, cancelled dialogs. |
-| `stop` | `lane_id` | Closes stdin, waits, then signals the process group. |
+| `stop` | `lane_id` | Closes stdin, waits, then signals the process group. An orphan id is killed and cleared. |
 | `abort` | `lane_id` | Stops the current run and waits for idle. |
 
 ### Arguments
@@ -91,7 +91,7 @@ One long-lived pi child in RPC mode. One action per call.
 
 | Limit | Value | Reason |
 | :--- | :--- | :--- |
-| Live lanes | 4 | Caps process and session use. |
+| Live lanes | 4 | Caps long-lived lanes. A delegation does not count against this cap. |
 | Writers per session | 1 | Two pi processes on one session file corrupt it. |
 | Delegate budget | 240 s default, 360 s maximum | Stays below the Hermes tool deadline of 420 s. |
 | Returned text | 20,000 characters | The full stream stays in the log. |
@@ -121,8 +121,8 @@ the refusal names the lane that holds it.
 
 A lane writes every RPC record to a JSONL file under the profile's plugin data
 directory. The file is created with owner-only permissions. Common token shapes
-are replaced before a record reaches the disk. The log still holds the full run,
-so treat it as sensitive.
+are replaced before a record reaches the disk, including a value nested inside
+JSON text. The log still holds the full run, so treat it as sensitive.
 
 `pi_lane` with `action="logs"` returns the path.
 

@@ -13,7 +13,7 @@ import json
 from . import config
 
 
-def encode(obj: dict) -> bytes:
+def encode(obj) -> bytes:
     """Serialize one command as a single LF-terminated line."""
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
 
@@ -35,44 +35,60 @@ class LineSplitter:
     the parser as data.
     """
 
-    __slots__ = ("_buf", "_overflowed")
+    __slots__ = ("_buf", "_overflowed", "_discarding")
 
     def __init__(self) -> None:
         self._buf = bytearray()
         self._overflowed = False
+        self._discarding = False
 
     def feed(self, chunk: bytes) -> list[bytes]:
-        buf = self._buf
-        buf += chunk
-        if len(buf) > config.MAX_LINE_BYTES:
-            # A record this large is a fault. Drop the buffer rather than
-            # grow without bound, and report the overflow through finish().
-            buf.clear()
-            self._overflowed = True
-            return []
+        data = bytes(self._buf) + chunk
+        self._buf.clear()
         out: list[bytes] = []
         start = 0
         while True:
-            index = buf.find(b"\n", start)
+            if self._discarding:
+                # Inside an oversized line: skip to its terminator, so the tail
+                # of a huge record is never parsed as a record of its own.
+                index = data.find(b"\n", start)
+                if index < 0:
+                    return out
+                self._discarding = False
+                start = index + 1
+                continue
+            index = data.find(b"\n", start)
             if index < 0:
                 break
-            line = bytes(buf[start:index])
+            line = data[start:index]
             start = index + 1
             if line.endswith(b"\r"):
                 line = line[:-1]
             if line:
                 out.append(line)
-        if start:
-            del buf[:start]
+        tail = data[start:]
+        if len(tail) > config.MAX_LINE_BYTES:
+            # Start discarding and record the loss. The caller reports it.
+            self._discarding = True
+            self._overflowed = True
+            return out
+        self._buf += tail
         return out
 
     def finish(self) -> bytes | None:
         """Return the trailing partial line, if any, then reset."""
-        rest = bytes(self._buf)
+        rest = b"" if self._discarding else bytes(self._buf)
         self._buf.clear()
+        self._discarding = False
         if rest.endswith(b"\r"):
             rest = rest[:-1]
         return rest or None
+
+    def take_overflow(self) -> bool:
+        """Return the overflow flag once and clear it."""
+        seen = self._overflowed
+        self._overflowed = False
+        return seen
 
     @property
     def overflowed(self) -> bool:

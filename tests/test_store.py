@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import time
+
 import pytest
 
 
@@ -73,3 +77,85 @@ def test_a_dead_pid_is_not_kept_as_an_orphan(store_module, tmp_path):
     )
     store = store_module.LaneStore(data)
     assert store.orphans() == []
+
+
+def test_a_dead_lane_releases_its_session_lock(
+    store_module, engine, fake_pi, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    store = store_module.LaneStore(tmp_path / "data")
+    spec = engine.LaneSpec(cwd=str(tmp_path), pi_path=fake_pi, session_id="s1")
+    first = store.start(spec)
+    try:
+        first.kill()
+        deadline = time.time() + 5
+        while not first.dead and time.time() < deadline:
+            time.sleep(0.01)
+        # The documented resume path must work after a crash.
+        second = store.start(
+            engine.LaneSpec(cwd=str(tmp_path), pi_path=fake_pi, session_id="s1")
+        )
+        assert second.lane_id != first.lane_id
+    finally:
+        store.stop_all()
+
+
+def test_orphans_survive_a_second_restart(
+    store_module, engine, fake_pi, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    data = tmp_path / "data"
+    first = store_module.LaneStore(data)
+    lane = first.start(engine.LaneSpec(cwd=str(tmp_path), pi_path=fake_pi))
+    try:
+        second = store_module.LaneStore(data)
+        assert len(second.orphans()) == 1
+        second._persist()  # simulate the write that follows a restart
+        third = store_module.LaneStore(data)
+        assert len(third.orphans()) == 1, "the second restart erased the orphan"
+    finally:
+        first.stop_all()
+
+
+def test_the_lane_cap_does_not_block_a_delegation(
+    store_module, engine, fake_pi, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    store = store_module.LaneStore(tmp_path / "data")
+    try:
+        for _ in range(store_module.config.MAX_LANES):
+            store.start(engine.LaneSpec(cwd=str(tmp_path), pi_path=fake_pi))
+        delegate = store.start(
+            engine.LaneSpec(cwd=str(tmp_path), pi_path=fake_pi, purpose="delegate")
+        )
+        assert delegate.snapshot()["purpose"] == "delegate"
+    finally:
+        store.stop_all()
+
+
+def test_stop_on_an_orphan_clears_it(store_module, tmp_path):
+    data = tmp_path / "data"
+    data.mkdir(parents=True)
+    # A real live process, in its own group so the kill stays contained.
+    child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        (data / "lanes.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "lanes": {},
+                    "orphans": {"pi-old": {"lane_id": "pi-old", "pid": child.pid}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        store = store_module.LaneStore(data)
+        assert len(store.orphans()) == 1
+        result = store.stop("pi-old")
+        assert result["orphan"] is True
+        assert result["killed"] is True
+        assert store.orphans() == []
+        child.wait(timeout=5)
+    finally:
+        if child.poll() is None:
+            child.kill()

@@ -67,6 +67,21 @@ def redact(data: bytes) -> bytes:
     return data
 
 
+def _redact_obj(obj):
+    """Redact string values inside a parsed record, before serialization.
+
+    A secret inside a nested JSON string is escaped on the wire, so a regex
+    over the serialized bytes misses it. Walking the parsed value catches it.
+    """
+    if isinstance(obj, str):
+        return redact(obj.encode("utf-8", "replace")).decode("utf-8", "replace")
+    if isinstance(obj, dict):
+        return {key: _redact_obj(value) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_redact_obj(value) for value in obj]
+    return obj
+
+
 
 def new_lane_id() -> str:
     return "pi-" + uuid.uuid4().hex[:8]
@@ -232,6 +247,7 @@ class Lane:
         self._results: dict[str, dict] = {}
         self._pending_lock = threading.Lock()
         self._counter = 0
+        self._pending_runs = 0
 
         self._splitter = protocol.LineSplitter()
         self._log = None
@@ -316,8 +332,12 @@ class Lane:
     # --------------------------------------------------------------- plumbing
 
     def _next_id(self) -> str:
-        self._counter += 1
-        return f"{self.lane_id}-{self._counter}"
+        # Two threads can command one lane at once (a status poll during a
+        # prompt). An unsynchronised counter can hand both the same id, and one
+        # pending event would overwrite the other.
+        with self._pending_lock:
+            self._counter += 1
+            return f"{self.lane_id}-{self._counter}"
 
     def _write(self, obj: dict) -> None:
         data = protocol.encode(obj)
@@ -348,6 +368,14 @@ class Lane:
         payload["id"] = command_id
         event = threading.Event()
         with self._pending_lock:
+            if self.dead:
+                # A dead child would otherwise cost the caller a full timeout.
+                raise LaneDead(
+                    f"Lane {self.lane_id} is dead and cannot take {command_name!r}.",
+                    fix="Read the lane logs, then start a new lane.",
+                    lane=self.lane_id,
+                    reason=self.dead_reason,
+                )
             self._pending[command_id] = event
             self._pending_commands[command_id] = command_name
             self._results.pop(command_id, None)
@@ -361,7 +389,8 @@ class Lane:
                     command=command_name,
                     timeout_s=timeout,
                 )
-            record = self._results.pop(command_id, None)
+            with self._pending_lock:
+                record = self._results.pop(command_id, None)
         finally:
             with self._pending_lock:
                 self._pending.pop(command_id, None)
@@ -412,6 +441,14 @@ class Lane:
                         self._log_raw(line, kind="unparsed")
                         continue
                     self._handle(record)
+                if self._splitter.take_overflow():
+                    self._record_event(
+                        {
+                            "type": "lane_output_truncated",
+                            "limit_bytes": config.MAX_LINE_BYTES,
+                            "note": "One oversized record was discarded. The run continued.",
+                        }
+                    )
         except (ValueError, OSError) as exc:
             self._mark_dead(f"stdout read failed: {exc}")
         finally:
@@ -428,7 +465,10 @@ class Lane:
             for raw in iter(proc.stderr.readline, b""):
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                 if line:
-                    self.stderr_tail.append(line)
+                    # stderr can carry a token from a failing command.
+                    self.stderr_tail.append(
+                        redact(line.encode("utf-8", "replace")).decode("utf-8", "replace")
+                    )
         except (ValueError, OSError):
             pass
 
@@ -448,6 +488,17 @@ class Lane:
         with self._pending_lock:
             for event in self._pending.values():
                 event.set()
+        # The read loop is finished, so nothing else can write these.
+        self.close_log()
+        for stream in (
+            self.proc.stdout if self.proc is not None else None,
+            self.proc.stderr if self.proc is not None else None,
+        ):
+            try:
+                if stream is not None:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
 
     def _handle(self, record: dict) -> None:
         kind = record.get("type")
@@ -485,7 +536,9 @@ class Lane:
     def _answer_dialog(self, record: dict) -> None:
         dialog_id = record.get("id")
         method = record.get("method") or record.get("kind") or "unknown"
-        self.dialogs.append({"at": _now(), "method": method, "id": dialog_id})
+        with self._cond:
+            self.dialogs.append({"at": _now(), "method": method, "id": dialog_id})
+            self._cond.notify_all()
         try:
             self._write(
                 {
@@ -511,7 +564,9 @@ class Lane:
             if kind == "agent_start":
                 self.run_gen += 1
                 self._text_parts = []
+                self._last_text = ""
                 self.last_aborted = False
+                self._pending_runs = max(0, self._pending_runs - 1)
             elif kind == "message_update":
                 delta = record.get("assistantMessageEvent")
                 if isinstance(delta, dict) and delta.get("type") == "text_delta":
@@ -546,16 +601,38 @@ class Lane:
                 summary["aborted"] = self.last_aborted
             self.events.append(summary)
             self._cond.notify_all()
-        self._log_raw(protocol.encode(record)[:-1])
+        # Redact the parsed values, not the serialized line: a secret inside a
+        # nested JSON string is escaped on the wire, and a regex over the bytes
+        # would miss it.
+        self._log_raw(protocol.encode(_redact_obj(record))[:-1])
 
     def _log_raw(self, line: bytes, kind: str = "record") -> None:
         log = self._log
         if log is None:
             return
+        if kind == "record":
+            payload = redact(line)
+        else:
+            # Keep the file valid JSONL even when the child emitted rubbish.
+            wrapper = {
+                "type": f"lane_{kind}",
+                "at": _now(),
+                "raw": line.decode("utf-8", "replace")[:4000],
+            }
+            payload = protocol.encode(_redact_obj(wrapper))[:-1]
         try:
-            log.write(redact(line) + b"\n")
+            log.write(payload + b"\n")
         except OSError:
             self._log = None
+
+    def close_log(self) -> None:
+        log = self._log
+        self._log = None
+        if log is not None:
+            try:
+                log.close()
+            except OSError:
+                pass
 
     def _mark_dead(self, reason: str) -> None:
         with self._cond:
@@ -573,7 +650,18 @@ class Lane:
         command: dict = {"type": "prompt", "message": message}
         if behavior:
             command["streamingBehavior"] = behavior
-        return self.command(command, timeout)
+        # Count the prompt before it leaves, so a wait that arrives in the gap
+        # before agent_start does not read the lane as idle.
+        with self._cond:
+            self._pending_runs += 1
+            self._cond.notify_all()
+        try:
+            return self.command(command, timeout)
+        except BaseException:
+            with self._cond:
+                self._pending_runs = max(0, self._pending_runs - 1)
+                self._cond.notify_all()
+            raise
 
     def steer(self, message: str, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
         return self.command({"type": "steer", "message": message}, timeout)
@@ -586,12 +674,6 @@ class Lane:
 
     def get_state(self, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
         return self.command({"type": "get_state"}, timeout)
-
-    def get_stats(self, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
-        return self.command({"type": "get_session_stats"}, timeout)
-
-    def clear_queue(self, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
-        return self.command({"type": "clear_queue"}, timeout)
 
     # ---------------------------------------------------------------- waiting
 
@@ -639,7 +721,7 @@ class Lane:
         """Wait until the lane has no run in flight."""
         deadline = time.monotonic() + max(0.0, timeout)
         with self._cond:
-            while self.run_gen == 0 or self.settled_gen < self.run_gen:
+            while self.run_gen > self.settled_gen or self._pending_runs:
                 if self.dead:
                     return self._settle_result(False, "dead")
                 remaining = deadline - time.monotonic()
@@ -652,7 +734,7 @@ class Lane:
 
     def is_running(self) -> bool:
         with self._cond:
-            return self.run_gen > self.settled_gen
+            return self.run_gen > self.settled_gen or self._pending_runs > 0
 
     def snapshot(self) -> dict:
         with self._cond:
@@ -664,6 +746,11 @@ class Lane:
                 state = "running"
             else:
                 state = "idle"
+            info_model = (
+                self.state_info.get("model") if isinstance(self.state_info, dict) else None
+            )
+            live_model = info_model.get("id") if isinstance(info_model, dict) else None
+            live_provider = info_model.get("provider") if isinstance(info_model, dict) else None
             return {
                 "lane_id": self.lane_id,
                 "state": state,
@@ -671,8 +758,8 @@ class Lane:
                 "pid": self.pid,
                 "cwd": self.spec.cwd,
                 "session_id": self.spec.session_id,
-                "model": self.spec.model,
-                "provider": self.spec.provider,
+                "model": self.spec.model or live_model,
+                "provider": self.spec.provider or live_provider,
                 "thinking": self.spec.thinking,
                 "tools": self.spec.tools,
                 "trust": self.spec.trust,
@@ -705,22 +792,27 @@ class Lane:
 
     def kill(self) -> None:
         if self.proc is None:
+            self.close_log()
             return
         _kill_tree(self.pid, 9)
+        self.close_log()
 
     def stop(self, grace: float = config.STOP_GRACE_S) -> dict:
         """Orderly shutdown: close stdin, wait, then kill the group."""
         if self.proc is None:
+            self.close_log()
             return {"stopped": True, "exit_code": None}
         self.close_input()
         try:
             code = self.proc.wait(timeout=grace)
+            self.close_log()
             return {"stopped": True, "exit_code": code, "forced": False}
         except subprocess.TimeoutExpired:
             pass
         self.terminate()
         try:
             code = self.proc.wait(timeout=config.TERM_GRACE_S)
+            self.close_log()
             return {"stopped": True, "exit_code": code, "forced": True}
         except subprocess.TimeoutExpired:
             pass
@@ -729,6 +821,7 @@ class Lane:
             code = self.proc.wait(timeout=config.TERM_GRACE_S)
         except subprocess.TimeoutExpired:
             code = None
+        self.close_log()
         return {"stopped": True, "exit_code": code, "forced": True, "killed": True}
 
 
