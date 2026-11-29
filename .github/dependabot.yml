@@ -1,0 +1,18 @@
+version: 2
+
+updates:
+  # The workflow pins major action tags, and a major bump is where the runtime
+  # and credential-handling changes land. This repo has no runtime
+  # dependencies, so there is no pip entry.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
