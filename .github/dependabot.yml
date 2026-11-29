@@ -1,5 +1,7 @@
 version: 2
 
+# Weekly check for newer action versions. Grouped minor and patch bumps arrive
+# as one PR; a major bump arrives alone because it needs a real review.
 updates:
   # The workflow pins major action tags, and a major bump is where the runtime
   # and credential-handling changes land. This repo has no runtime
