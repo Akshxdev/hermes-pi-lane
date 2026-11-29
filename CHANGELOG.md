@@ -97,15 +97,15 @@ already fixed by the second round. Four were real, and the test count is 67.
   It is now refused, with a fix that names `prompt`.
 - A non-numeric `timeout_s` silently became the default. It is now refused.
 
-### The /pi command
+### One way in
 
-- The plugin registers one in-session command, `/pi <task>`. It runs one task
-  through `pi_delegate` and returns the text, the time and the session id. With
-  no task it prints the help and the live lanes and starts nothing.
-- Registration is guarded: a host without `register_command` still loads the
-  two tools.
-- The README said "You do not type a command or a tool call". That was true for
-  the normal path but it read as if a command is impossible. It now says that
-  asking in words is one way and `/pi` is the other.
-- The bundle still holds one skill, `pi-lane`, so both tools come from one
-  place.
+- A `/pi` command was added and then removed before release. A command handler
+  gets the raw text and returns text. It never reaches the model, so it cannot
+  pick between one-shot, resume and lane. The command covers only one of the
+  three shapes, which makes two doors with unequal power.
+- The skill is the single entry point. It covers all three shapes because the
+  agent is the router, and the agent is the only part that can judge which one
+  fits.
+- `pi-coding-agent`, the earlier standalone skill that drove pi through the
+  terminal, was deleted. Two skills with the same trigger pointed at different
+  mechanisms, and the old one bypassed session locking, steering and the log.
