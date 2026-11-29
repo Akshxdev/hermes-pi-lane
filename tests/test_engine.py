@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 
 import pytest
@@ -121,6 +122,37 @@ def test_unknown_command_does_not_hang(engine, fake_pi, tmp_path, monkeypatch):
         assert getattr(caught.value, "code", "") == "command_timeout"
     finally:
         lane.stop()
+
+
+def test_a_log_line_redacts_common_tokens(engine):
+    line = (
+        b'{"text":"key sk-abcdef0123456789xyz and ghp_'
+        + b"A" * 30
+        + b' and bearer abcdefghijklmnopqrstuvwx"}'
+    )
+    out = engine.redact(line)
+    assert b"sk-abcdef" not in out
+    assert b"ghp_AAAA" not in out
+    assert b"abcdefghijklmnopqrstuvwx" not in out
+    assert out.count(b"[redacted]") == 3
+    assert b'"text"' in out
+
+
+def test_redaction_leaves_plain_text_alone(engine):
+    plain = b'{"text":"the build passed","count":3}'
+    assert engine.redact(plain) == plain
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes only")
+def test_the_lane_log_is_private(engine, fake_pi, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    log = tmp_path / "logs" / "lane.jsonl"
+    spec = engine.LaneSpec(cwd=str(tmp_path), pi_path=fake_pi)
+    lane = engine.Lane(engine.new_lane_id(), spec, log_path=str(log))
+    lane.start()
+    lane.stop()
+    assert log.exists()
+    assert log.stat().st_mode & 0o777 == 0o600
 
 
 def test_stop_is_orderly(engine, fake_pi, tmp_path, monkeypatch):

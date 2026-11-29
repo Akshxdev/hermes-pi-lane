@@ -28,9 +28,9 @@ returns a result to the agent.
 | **`pi_delegate`** | One task, one answer. Synchronous. | A bounded job: fix this test, review this diff, add this function. |
 | **`pi_lane`** | One long-lived pi child in **RPC mode**, held open across agent turns. | Long work, or work that you must correct while it runs. |
 
-`pi_delegate` starts a fresh session, or continues a named session. It returns
-the session id on every path. The timeout path returns the id too. You can
-resume the same work with one more call.
+`pi_delegate` starts a fresh session, or continues a named session. It chooses
+the session id before it starts the child. The result carries that id. A fault
+after that point carries it too, and the timeout path returns it.
 
 `pi_lane` keeps stdin and stdout open. The lane holds a session across agent
 turns. Call the tool with one action at a time:
@@ -178,7 +178,9 @@ subset.
 - **The plugin cancels an extension dialog and logs it.** RPC mode has no user
   surface. A silent approval changes what the run did.
 - **Credentials stay out of reach.** The plugin never reads
-  `~/.pi/agent/auth.json` and never logs a key or a token.
+  `~/.pi/agent/auth.json`. It replaces common token shapes before it writes a
+  lane log, and it creates that log with owner-only permissions. The log still
+  holds the full run, so treat it as sensitive.
 - **A repository can lie to the model.** Prompt injection is an open problem.
   Treat the output as untrusted.
 - **For untrusted work, use a container or a dedicated user account.** That
@@ -213,7 +215,7 @@ pi_lane(action="status")     # lists live lanes and orphans
 If you change the code, run these commands:
 
 ```bash
-python -m pytest -q                    # 35 tests, no model call
+python -m pytest -q                    # 40 tests, no model call
 hermes plugins validate .              # 15 manifest and safety checks
 hermes plugins doctor .                # import and registration
 ```
