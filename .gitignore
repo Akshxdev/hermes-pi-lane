@@ -11,6 +11,7 @@
 !/.editorconfig
 !/plugin.yaml
 !/pyproject.toml
+!/assets/
 !/README.md
 !/LICENSE
 !/CHANGELOG.md

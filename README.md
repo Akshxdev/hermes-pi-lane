@@ -1,146 +1,237 @@
-# hermes-pi-lane
+<p align="center">
+  <img src="assets/banner.png" alt="hermes-pi-lane: delegate coding to pi" width="100%">
+</p>
 
-A Hermes native plugin. It runs the `pi` coding agent as a delegated worker.
+<h1 align="center">hermes-pi-lane ☤</h1>
 
-Hermes keeps the plan, the judgement and the budget. pi does the repository work.
+<p align="center">
+  <a href="https://github.com/Akshxdev/hermes-pi-lane/releases"><img src="https://img.shields.io/badge/version-0.1.0-FFC531?style=for-the-badge" alt="Version 0.1.0"></a>
+  <a href="#requirements"><img src="https://img.shields.io/badge/pi-0.85.1%20to%201.7.0-A8542E?style=for-the-badge" alt="Tested with pi 0.85.1 to 1.7.0"></a>
+  <a href="#requirements"><img src="https://img.shields.io/badge/hermes-%E2%89%A50.22.0-8B7A5A?style=for-the-badge" alt="Hermes 0.22.0 or later"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3D1E0D?style=for-the-badge" alt="MIT license"></a>
+</p>
 
-## The two tools
+<p align="center">
+  A Hermes plugin that runs the <b>pi</b> coding agent as a delegated worker.<br>
+  Hermes keeps the plan, the judgement and the budget. pi does the repository work.
+</p>
 
-| Tool | Shape | When to use it |
-| --- | --- | --- |
-| `pi_delegate` | One task, one answer. Synchronous. | A bounded job: fix this test, review this diff, add this function. |
-| `pi_lane` | One long-lived pi child in **RPC mode** over a persistent subprocess. | A long job, or a job you must steer while it runs. |
+---
 
-`pi_delegate` starts a fresh session, or continues a named one. It returns the
-session id on every path. If the budget expires, you get the id back and resume
-the same work with one more call.
+## What it does
+
+This plugin gives a Hermes agent two tools. Each tool starts a `pi` process and
+returns a result to the agent.
+
+| Tool | Shape | Use it for |
+| :--- | :--- | :--- |
+| **`pi_delegate`** | One task, one answer. Synchronous. | A bounded job: fix this test, review this diff, add this function. |
+| **`pi_lane`** | One long-lived pi child in **RPC mode**, held open across agent turns. | Long work, or work that you must correct while it runs. |
+
+`pi_delegate` starts a fresh session, or continues a named session. It returns
+the session id on every path. The timeout path returns the id too. You can
+resume the same work with one more call.
 
 `pi_lane` keeps stdin and stdout open. The lane holds a session across agent
-turns. You can send a prompt, steer a run, follow up, read status, read logs,
-abort the run, or stop the child. The live lane is an RPC subprocess, not a
-thread and not an HTTP service.
+turns. Call the tool with one action at a time:
+
+```
+start   begin a lane and return its id in about two seconds
+send    send a prompt, a steer, or a follow-up
+wait    block until the run settles
+status  show state, model, tokens, last tool and last text
+logs    show recent events and the path of the full event log
+abort   stop the current run and wait for idle
+stop    shut down in order, then kill the process group after a grace period
+```
+
+The live lane is an RPC subprocess. It is not a thread and not an HTTP service.
+
+## Why this exists
+
+Hermes can run a shell command. It cannot hold one child process across agent
+turns. It cannot match a response to a command. It cannot steer a run that is in
+flight.
+
+`pi` speaks RPC over JSONL. One child process holds one control channel. The
+channel reports real completion events.
+
+This plugin turns that protocol into two tools. An agent calls the tools without
+a shell. The agent gets a session id on every path, token counts, and a way to
+correct a run that is already in flight.
 
 ## Install
 
-```bash
-hermes plugins install Akshxdev/hermes-pi-lane
-```
+1. Install the plugin.
 
-Or from a local clone:
+   ```bash
+   hermes plugins install Akshxdev/hermes-pi-lane
+   ```
 
-```bash
-hermes plugins install /path/to/hermes-pi-lane
-```
+2. If you work from a local clone, install from the path.
 
-Then check the plugin:
+   ```bash
+   hermes plugins install /path/to/hermes-pi-lane
+   ```
 
-```bash
-hermes plugins doctor hermes-pi-lane
-```
+3. Make sure that the install is complete.
+
+   ```bash
+   hermes plugins doctor hermes-pi-lane
+   ```
+
+The doctor command reports two tools. The tools appear in a new session, not in
+the current one.
 
 ## Requirements
 
+Make sure that these items are ready before you start:
+
 - Hermes 0.22.0 or later. The plugin uses the documented plugin API only.
 - `pi` on `PATH`, or a path in the `pi_path` argument.
-- A working pi provider. Check it with `pi auth check --provider <name> --json`.
-- Python 3.10 or later. No third-party Python package is required.
+- A pi provider with valid credentials.
+- Python 3.10 or later. The plugin needs no third-party Python package.
 
-## Tested range
+Make sure that the provider answers:
+
+```bash
+pi auth check --provider <name> --json
+```
+
+### Tested range
 
 | Component | Tested |
-| --- | --- |
+| :--- | :--- |
 | pi | 0.85.1 to 1.7.0 |
 | Hermes | 0.23.4 |
 
-A version outside this range gets a warning, not a refusal. The plugin probes
-what it needs and reports a fault with a named fix. A number alone never blocks
-an install.
+A version outside this range gives a warning. It does not stop the install. The
+plugin probes the features that it needs. A fault names the fix.
 
-## Use
+## Quick start
 
-One task:
-
-```
-pi_delegate(prompt="The test in tests/test_api.py fails. Fix the cause and run the test.",
-            cwd="/repo")
-```
-
-Resume that work later:
+**One task.** Run the delegate tool.
 
 ```
-pi_delegate(prompt="Now add a test for the 401 path.", cwd="/repo", session_id="<id from above>")
+pi_delegate(
+  prompt="The test in tests/test_api.py fails. Fix the cause. Run the test.",
+  cwd="/repo"
+)
 ```
 
-A live lane:
+**Continue the work.** Pass the same session id in a later call.
 
 ```
-pi_lane(action="start", cwd="/repo", session_id="feature-a")
-pi_lane(action="send", lane_id="<id>", message="Add retry to the client")
-pi_lane(action="send", lane_id="<id>", mode="steer", message="Keep the existing timeouts.")
-pi_lane(action="wait", lane_id="<id>", timeout_s=120)
-pi_lane(action="status", lane_id="<id>")
-pi_lane(action="stop", lane_id="<id>")
+pi_delegate(
+  prompt="Now add a test for the 401 path.",
+  cwd="/repo",
+  session_id="<id from the first call>"
+)
 ```
 
-A prompt response means accepted, not finished. Call `wait` or read `status` to
-learn when the run settles.
+**A live lane.** Start a lane, then send to it.
+
+```
+pi_lane(action="start",  cwd="/repo", session_id="feature-a")
+pi_lane(action="send",   lane_id="<id>", message="Add retry to the client")
+pi_lane(action="send",   lane_id="<id>", mode="steer",
+        message="Keep the existing timeouts.")
+pi_lane(action="wait",   lane_id="<id>", timeout_s=120)
+pi_lane(action="stop",   lane_id="<id>")
+```
+
+A prompt response means accepted. It does not mean finished. Call `wait` or read
+`status` to learn when the run settles.
+
+## How it works
+
+One lane is one pi child process. Four parts drive it.
+
+1. **A reader thread** drains stdout without pause. pi applies backpressure, and
+   a reader that stops stalls the child.
+2. **A writer lock** sends one command at a time on stdin.
+3. **A pending map** matches each response to its command id. A missing response
+   raises a timeout. The lane never hangs.
+4. **A ring buffer** holds the last 500 events in memory. **A log file** holds
+   every record on disk, byte for byte.
+
+Completion is `agent_settled`. Do not use `agent_end`. A retry, a compaction, a
+steer or a follow-up can follow `agent_end`.
+
+The frame split uses the byte LF only. A text-mode reader also splits on U+2028
+and U+2029. Both are legal inside a JSON string.
+
+Read [`docs/design.md`](docs/design.md) for the timeout arithmetic, the locking
+rule and the ledger. Read [`docs/protocol.md`](docs/protocol.md) for the RPC
+subset.
 
 ## Safety
 
-CAUTION: pi has no sandbox. Every pi tool call and every `bash` command runs
-with the permissions of the user who started Hermes.
+> **CAUTION:** pi has no sandbox. Every pi tool call and every `bash` command
+> runs with the permissions of the user who started Hermes.
 
-- `trust` is false by default. The plugin passes `--no-approve`, so project-local
-  pi files are ignored.
-- `tools` defaults to `read,bash,edit,write`. Pass a smaller list for review work,
-  for example `read,grep,find,ls`.
-- An extension dialog is cancelled by default and logged. RPC mode has no user
-  surface, so a silent approval would change what the run did.
-- The plugin never reads `~/.pi/agent/auth.json`. It never logs a key or a token.
-- A repository can lie to the model. Prompt injection is an open problem. Treat
-  the output as untrusted.
-- For untrusted work, use a container or a dedicated user account. That decision
-  sits outside Hermes and outside pi.
+- **Trust is off by default.** The plugin passes `--no-approve`, so pi ignores
+  project-local files. Set `trust: true` for one call, and only after you read
+  that repository's pi configuration.
+- **The tool list defaults to `read,bash,edit,write`.** Pass a smaller list for
+  review work, for example `read,grep,find,ls`.
+- **The plugin cancels an extension dialog and logs it.** RPC mode has no user
+  surface. A silent approval changes what the run did.
+- **Credentials stay out of reach.** The plugin never reads
+  `~/.pi/agent/auth.json` and never logs a key or a token.
+- **A repository can lie to the model.** Prompt injection is an open problem.
+  Treat the output as untrusted.
+- **For untrusted work, use a container or a dedicated user account.** That
+  decision sits outside Hermes and outside pi.
 
 ## Limits
 
-- Four live lanes at a time.
-- One writer per `(working directory, session id)`. Two pi processes on one
-  session file corrupt it, so the second start is refused with the holder named.
-- `pi_delegate` budget: 240 s by default, 360 s maximum. This stays below the
-  Hermes tool deadline of 420 s.
-- Returned text is capped at 20,000 characters. The full event stream is on
-  disk. Call `pi_lane action=logs` to find the path.
-- Cost can read `0` when the provider publishes no price. Token counts are
-  reported as pi gives them.
+| Limit | Value | Reason |
+| :--- | :--- | :--- |
+| Live lanes | 4 | This limit caps the number of processes and sessions. |
+| Writers per session | 1 | Two pi processes on one session file corrupt it. |
+| `pi_delegate` budget | 240 s default, 360 s maximum | The budget stays below the Hermes tool deadline of 420 s. |
+| Returned text | 20,000 characters | The full stream stays in the log file. |
+| `wait` per call | 300 s | Long work belongs in a lane, not in one tool call. |
+
+The plugin refuses a second start on a live `(working directory, session id)`
+pair. The refusal names the lane that holds it.
 
 ## After a crash
 
-Every lane is written to a ledger with its pid. On the next load, a lane whose
-process is still alive is reported as an orphan. It is never adopted silently,
-because the pipes that could drive it are gone. `pi_lane action=status` lists
-orphans.
+The plugin writes every lane to a ledger with its pid. The next load checks each
+pid. A lane whose process is still alive becomes an **orphan**.
 
-## Prior art
+The plugin never adopts an orphan. It has no pipe to that process.
 
-These plugins already put coding agents under Hermes:
+```
+pi_lane(action="status")     # lists live lanes and orphans
+```
 
-- `bmcszk/hermes-pi-delegation` — `pi_launch` and `pi_manage`, a detached client
-  plus a file registry.
-- `capthvnsen/hermes-conductor` — one captain over many coding agents.
-- `chiwangtw/hermes-plugin-call-me-back` — dispatch a job and wake the
-  conversation when it stops.
+## Development
 
-This plugin adds one thing: a live in-process lane with streaming status and
-mid-run steering, behind the same two-tool surface as the one-shot path. The
-prior art is not less capable. It is a different cut.
+If you change the code, run these commands:
 
-## Scope
+```bash
+python -m pytest -q                    # 35 tests, no model call
+hermes plugins validate .              # 15 manifest and safety checks
+hermes plugins doctor .                # import and registration
+```
 
-Not in this version: a dashboard tab, a `hermes pi` command, and catalog entry.
-A dashboard tab belongs to the host agent. The catalog pull request comes after
-the local build is verified.
+The test suite drives a fake `pi`. The fake speaks the real framing. A test
+makes no model call. The suite covers a steer, a dialog, a crash in the middle
+of a run and a malformed line.
+
+## Documentation
+
+| Document | Contents |
+| :--- | :--- |
+| [`docs/design.md`](docs/design.md) | Why a plugin, the engine rules, the timeouts, the locks, the ledger. |
+| [`docs/protocol.md`](docs/protocol.md) | The pi RPC subset, the framing rules, the event map. |
+| [`skills/pi-lane/SKILL.md`](skills/pi-lane/SKILL.md) | The bundled skill: choose a shape, steer a run, read a fault code. |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release history. |
 
 ## License
 
-MIT.
+MIT. The banner uses [Press Start 2P](https://fonts.google.com/specimen/Press+Start+2P)
+under the SIL Open Font License. See [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt).
