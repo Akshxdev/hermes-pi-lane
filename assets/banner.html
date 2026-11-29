@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>hermes-pi-lane</title>
+<style>
+  @font-face {
+    font-family: "Press Start 2P";
+    src: url("./fonts/PressStart2P-Regular.woff2") format("woff2");
+    font-weight: 400;
+    font-style: normal;
+    font-display: block;
+  }
+  html, body { margin: 0; padding: 0; background: #0B0B09; }
+  .banner {
+    position: relative;
+    width: 1600px;
+    height: 560px;
+    background: #0B0B09;
+    overflow: hidden;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  }
+
+  .kicker {
+    position: absolute; left: 100px; top: 70px;
+    font-size: 19px; font-weight: 700; letter-spacing: 0.36em;
+    color: #8B7A5A; text-transform: uppercase;
+  }
+
+  /* Editorial margin marker. Short, and clear of the wordmark. */
+  .rule {
+    position: absolute; left: 52px; top: 150px; width: 3px; height: 152px;
+    background: #A8542E;
+  }
+
+  /* Press Start 2P draws on an 8px grid at 128px, so layer offsets are
+     exact multiples of 8 and the echoes stay on the pixel grid. */
+  .mark-wrap { position: absolute; left: 96px; top: 146px; width: 1100px; height: 190px; }
+  .mark {
+    position: absolute; left: 0; top: 0;
+    font-family: "Press Start 2P", monospace;
+    font-size: 128px; line-height: 1; letter-spacing: 0;
+    white-space: nowrap;
+  }
+  .deep  { color: #3D1E0D; transform: translateY(16px); }
+  .terra { color: #A8542E; transform: translateY(8px); }
+  .face  { color: #FFC531; }
+
+  .tagline {
+    position: absolute; left: 100px; top: 318px;
+    font-size: 21px; letter-spacing: 0.04em; color: #B5A47C;
+  }
+  .tagline b { color: #FFC531; font-weight: 700; }
+
+  .rail { position: absolute; left: 100px; width: 1400px; height: 3px; }
+  /* The rail is one step dimmer than the wordmark, so it reads as structure. */
+  .rail-solid { top: 384px; background: #C0912A; }
+  .rail-dash {
+    top: 424px;
+    background: repeating-linear-gradient(90deg, #A8542E 0 26px, transparent 26px 44px);
+  }
+
+  .node { position: absolute; width: 14px; height: 14px; }
+  .node-gold { background: #FFC531; }
+  .node-terra { background: #A8542E; }
+
+  /* A task on the one-shot rail drops into the live lane. */
+  .drop {
+    position: absolute; left: 1026px; top: 386px; width: 2px; height: 42px;
+    background: #7A6748;
+  }
+
+  .rail-label {
+    position: absolute; left: 100px;
+    font-size: 15px; letter-spacing: 0.26em; text-transform: uppercase;
+  }
+  .label-one { top: 356px; color: #7A6748; }
+  .label-live { top: 444px; color: #A8542E; }
+
+  .foot { position: absolute; top: 506px; font-size: 15px; letter-spacing: 0.18em; color: #5F5340; }
+  .foot-left { left: 100px; }
+  .foot-right { right: 100px; color: #6F6248; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <div class="kicker">Hermes &middot; Native Plugin</div>
+    <div class="rule"></div>
+
+    <div class="mark-wrap">
+      <span class="mark deep">PI LANE</span>
+      <span class="mark terra">PI LANE</span>
+      <span class="mark face">PI LANE</span>
+    </div>
+
+    <div class="tagline">delegate coding to <b>pi</b></div>
+
+    <div class="rail-label label-one">one-shot &middot; resume</div>
+    <div class="rail rail-solid"></div>
+    <div class="node node-gold" style="left:100px;  top:378px;"></div>
+    <div class="node node-gold" style="left:560px;  top:378px;"></div>
+    <div class="node node-gold" style="left:1020px; top:378px;"></div>
+    <div class="node node-gold" style="left:1486px; top:378px;"></div>
+
+    <div class="drop"></div>
+
+    <div class="rail rail-dash"></div>
+    <div class="node node-terra" style="left:1020px; top:418px;"></div>
+    <div class="node node-terra" style="left:1240px; top:418px;"></div>
+    <div class="rail-label label-live">live &middot; rpc</div>
+
+    <div class="foot foot-left">steer mid-run</div>
+    <div class="foot foot-right">v0.1.0 &middot; MIT</div>
+  </div>
+</body>
+</html>

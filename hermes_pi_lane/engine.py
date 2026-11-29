@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -38,6 +39,33 @@ from .errors import (
 )
 
 _IS_WINDOWS = os.name == "nt"
+
+# A lane log holds the full run, so it can hold whatever a tool printed. These
+# patterns catch the common token shapes before the record reaches disk. The
+# match is deliberately narrow: a false positive costs one redacted string in a
+# debug log, and a false negative costs a leaked credential.
+_SECRET_PATTERNS = (
+    (re.compile(rb"sk-[A-Za-z0-9_\-]{16,}"), b"[redacted]"),
+    (re.compile(rb"ghp_[A-Za-z0-9]{20,}"), b"[redacted]"),
+    (re.compile(rb"gho_[A-Za-z0-9]{20,}"), b"[redacted]"),
+    (re.compile(rb"github_pat_[A-Za-z0-9_]{20,}"), b"[redacted]"),
+    (re.compile(rb"AKIA[0-9A-Z]{16}"), b"[redacted]"),
+    (re.compile(rb"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]{16,}"), rb"\1[redacted]"),
+    (
+        re.compile(
+            rb'(?i)("(?:api_?key|token|secret|password|authorization)"\s*:\s*")[^"]{8,}(")'
+        ),
+        rb"\1[redacted]\2",
+    ),
+)
+
+
+def redact(data: bytes) -> bytes:
+    """Replace the common credential shapes in one log line."""
+    for pattern, replacement in _SECRET_PATTERNS:
+        data = pattern.sub(replacement, data)
+    return data
+
 
 
 def new_lane_id() -> str:
@@ -238,8 +266,12 @@ class Lane:
         argv = self.spec.argv(pi_path)
         if self.log_path:
             try:
-                os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
-                self._log = open(self.log_path, "ab", buffering=0)
+                os.makedirs(os.path.dirname(self.log_path), mode=0o700, exist_ok=True)
+                # 0600: the log holds the full run, which can include tool output.
+                descriptor = os.open(
+                    self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
+                )
+                self._log = os.fdopen(descriptor, "ab", buffering=0)
             except OSError:
                 self._log = None
         kwargs: dict = {}
@@ -521,7 +553,7 @@ class Lane:
         if log is None:
             return
         try:
-            log.write(line + b"\n")
+            log.write(redact(line) + b"\n")
         except OSError:
             self._log = None
 

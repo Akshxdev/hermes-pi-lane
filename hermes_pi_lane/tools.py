@@ -158,10 +158,13 @@ def _error_payload(exc: BaseException) -> dict:
 
 
 def pi_delegate(args: dict) -> str:
+    session_id: str | None = None
     try:
         prompt = _text_arg(args, "prompt", required=True)
+        # Choose the id before anything can fail. A bad path, a missing binary
+        # or a locked session then still hands back the handle to resume with.
+        session_id = _text_arg(args, "session_id") or f"pi-{uuid.uuid4().hex[:8]}"
         spec = _spec_from_args(args, purpose="delegate")
-        session_id = spec.session_id or f"pi-{uuid.uuid4().hex[:8]}"
         spec.session_id = session_id
         budget = _clamp(
             args.get("timeout_s"),
@@ -226,7 +229,12 @@ def pi_delegate(args: dict) -> str:
             )
         return _dumps(payload)
     except BaseException as exc:  # noqa: BLE001 - a tool must always answer
-        return _dumps(_error_payload(exc))
+        payload = _error_payload(exc)
+        if session_id:
+            # The id is chosen before the child starts, so a fault still hands
+            # back the handle that resumes this work.
+            payload["session_id"] = session_id
+        return _dumps(payload)
 
 
 # ---------------------------------------------------------------------- pi_lane
@@ -372,8 +380,9 @@ DELEGATE_SCHEMA = {
     "description": (
         "Run one coding task with the pi agent and return its final text. Synchronous. "
         "Starts a fresh pi session, or continues a named one when session_id is given, "
-        "and blocks until pi settles or the budget expires. The session id comes back on "
-        "every path, including a timeout, so the work can be resumed. Use pi_lane "
+        "and blocks until pi settles or the budget expires. The session id is chosen "
+        "before the child starts and comes back in the result, in a fault that "
+        "follows, and on a timeout, so the work can be resumed. Use pi_lane "
         "instead when you need a long-lived child, live status, or mid-run steering."
     ),
     "parameters": {
@@ -420,6 +429,10 @@ DELEGATE_SCHEMA = {
                 "type": "number",
                 "description": f"Budget in seconds. Default {config.DEFAULT_DELEGATE_BUDGET_S:.0f}, "
                                f"maximum {config.MAX_DELEGATE_BUDGET_S:.0f}.",
+            },
+            "pi_path": {
+                "type": "string",
+                "description": "Path to the pi executable. Use it when pi is not on PATH.",
             },
         },
         "required": ["prompt"],
@@ -494,6 +507,10 @@ LANE_SCHEMA = {
             "trust": {
                 "type": "boolean",
                 "description": "Trust project-local pi files for a new lane. Default false.",
+            },
+            "pi_path": {
+                "type": "string",
+                "description": "Path to the pi executable. Use it when pi is not on PATH.",
             },
         },
         "required": ["action"],

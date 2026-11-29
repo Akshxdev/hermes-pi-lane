@@ -43,6 +43,23 @@ def test_data_dir_follows_the_profile(tools_module, monkeypatch, tmp_path):
     assert str(tmp_path / "profile-home") in tools_module._data_dir(object())
 
 
+def test_both_schemas_declare_pi_path(ctx):
+    for name, tool in ctx.tools.items():
+        parameters = tool["schema"]["parameters"]
+        assert "pi_path" in parameters["properties"], name
+        assert parameters.get("additionalProperties") is False
+
+
+def test_a_fault_after_the_id_is_chosen_returns_it(ctx, tools_module, fake_pi):
+    out = json.loads(
+        tools_module.pi_delegate(
+            {"prompt": "go", "cwd": "/nonexistent-directory", "pi_path": fake_pi}
+        )
+    )
+    assert out["code"] == "bad_argument"
+    assert out["session_id"]
+
+
 def test_both_tools_and_the_skill_are_registered(ctx):
     assert set(ctx.tools) == {"pi_delegate", "pi_lane"}
     assert "RPC" in ctx.tools["pi_lane"]["schema"]["description"]
