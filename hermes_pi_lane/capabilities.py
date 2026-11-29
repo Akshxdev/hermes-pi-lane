@@ -138,9 +138,9 @@ def probe(pi_path: str | None = None) -> dict:
         )
     elif low and high and (version < low or version > high):
         warnings.append(
-            f"pi {version_text} is outside the tested range "
-            f"{config.TESTED_PI[0]} to {config.TESTED_PI[1]}. The plugin continues; "
-            "if a command is rejected, report the fault with the version."
+            f"pi {version_text} is not the version this build was tested with. "
+            "The plugin continues; if a command is rejected, report the fault "
+            "with the version."
         )
     return {
         "path": path,

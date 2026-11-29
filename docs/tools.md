@@ -53,7 +53,7 @@ loads.
 | `duration_s` | Wall time. |
 | `lane_id` | The internal lane that ran the task. |
 | `log_path` | Full JSONL event log. |
-| `pi` | `version` and `tested` range. |
+| `pi` | `version`, and `tested` (the pi versions this build was tested against). |
 | `warnings` | Version warnings, if any. |
 
 On a timeout the plugin aborts the run, stops the child, and returns the
@@ -157,5 +157,5 @@ to list orphans.
 
 ## Version policy
 
-The plugin reads the pi version and warns when it is outside the tested range.
+The plugin reads the pi version and warns when it is not the tested version.
 It refuses only when pi cannot run. A number alone never blocks the plugin.

@@ -13,8 +13,7 @@ session, a log and an error code.
 
 Do not open a public issue for a security problem.
 
-Use the private reporting form on this repository, or email the address in the
-`author` field of `plugin.yaml`. Include:
+Use the private reporting form on this repository. Include:
 
 - the version from `plugin.yaml`
 - the pi version from `pi --version`

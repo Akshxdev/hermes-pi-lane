@@ -102,8 +102,8 @@ did, and an ignored dialog would hang the lane.
 ## Version policy
 
 A version number is a claim, not a fact. The plugin reads the pi version and
-warns when it is outside the tested range. It refuses only when pi cannot run.
-The tested range is recorded as evidence, not used as a gate.
+warns when it is not the tested version. It refuses only when pi cannot run.
+The tested version is recorded as evidence, not used as a gate.
 
 ## What was cut
 

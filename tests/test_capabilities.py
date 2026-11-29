@@ -25,7 +25,7 @@ def test_probe_warns_but_accepts_an_untested_build(capabilities, tmp_path):
     info = capabilities.probe(str(newer))
     assert info["version"] == "99.0.0"
     assert info["warnings"], "an untested version must produce a warning"
-    assert "tested range" in info["warnings"][0]
+    assert "not the version this build was tested with" in info["warnings"][0]
 
 
 def test_missing_binary_names_the_install_command(capabilities):
