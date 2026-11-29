@@ -113,13 +113,15 @@ already fixed by the second round. Four were real, and the test count is 67.
 ### Security audit before release
 
 Three independent reviews plus a privacy scan, run before the repository went
-public. 76 tests.
+public. Then a second review round: four reviewers, every finding fixed. 84
+tests.
 
 - `pi_path` and `trust` are no longer tool arguments. The version probe used to
   execute any file named `pi` that a tool call named, so prompt-injected text
   from a repository runs its own script before a lane starts. The binary
   and project trust are now environment settings: `HERMES_PI_LANE_PI` and
-  `HERMES_PI_LANE_TRUST`. A tool call that names either is refused.
+  `HERMES_PI_LANE_TRUST`. A tool call that sets `trust` is refused, and so is a
+  `pi_path` that differs from the operator's binary.
 - The redactor now catches private key blocks, `KEY=value` dumps, credentials in
   a URL, Google, Slack, GitLab, npm, Hugging Face and GitHub App tokens, JWTs,
   and OAuth key names such as `access_token` and `client_secret`. Before this,
@@ -143,3 +145,32 @@ public. 76 tests.
 - An empty `tools` value is refused. It used to fall through to the default
   `read,bash,edit,write`, so a caller trying to restrict tools got the widest
   set.
+
+### Second review round before release
+
+Four reviewers: an end-to-end run on real pi, an adversarial read of the
+security changes, a check of every public claim, and a clean install.
+
+- A private key block is redacted in one linear pass. The regex was quadratic:
+  128 KiB of markers cost 11 s, so one hostile record could hold the reader
+  thread for hours. 1 MiB now costs 1.9 ms.
+- The redactor also catches a quoted `KEY="value"`, `AWS_SECRET_ACCESS_KEY`,
+  `x-api-key`, a password-only DSN and an uppercase URL scheme.
+- An orphan is identified by pid and process start time. A recycled pid no
+  longer locks a session for the rest of the uptime, and a pid that cannot be
+  proved to be pi is cleared instead of signalled.
+- A lane whose child survives every signal is marked dead, so its slot and its
+  session key are released.
+- `stop` reports `status: error` with `code: stop_failed` when the process is
+  still alive.
+- A steer no longer rebases the run counters. The deltas measure from
+  `agent_start`.
+- A follow-up reserves its run, so a `wait` cannot return the previous answer.
+- A prompt answered `disposition: handled` returns at once instead of burning
+  the wait budget.
+- The ledger directory is fsynced after the rename, and the temp name is
+  unique.
+- User docs name one tested pi version, 1.7.0, and the probe warns on any
+  other.
+- The README install command passes `--enable`. Without it the plugin installs
+  disabled, and the tools never load.

@@ -26,8 +26,9 @@ You will get an answer within seven days.
 
 - **The agent is not trusted with operator settings.** `pi_path` and `trust` are
   environment settings (`HERMES_PI_LANE_PI`, `HERMES_PI_LANE_TRUST`), not tool
-  arguments. A tool call that names them is refused. The reason is that the
-  agent's context can contain text from the repository under review.
+  arguments. A tool call that sets `trust` is refused, and so is a `pi_path`
+  that differs from the operator's binary. The reason is that the agent's
+  context can contain text from the repository under review.
 - **The log is private and redacted.** It is created `0600` with `O_NOFOLLOW`,
   and common credential shapes are replaced before a record reaches disk. It
   still holds the full run, so treat it as sensitive.

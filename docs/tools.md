@@ -52,7 +52,7 @@ not already choose.
 | `duration_s` | Wall time. |
 | `lane_id` | The internal lane that ran the task. |
 | `log_path` | Full JSONL event log. |
-| `pi` | `version`, and `tested` (the pi versions this build was tested against). |
+| `pi` | `version`, and `tested` (the pi version this build was tested against). |
 | `warnings` | Version warnings, if any. |
 
 On a timeout the plugin aborts the run, stops the child, and returns the
@@ -129,6 +129,7 @@ the refusal names the lane that holds it.
 | `provider_error` | pi ended the turn with a provider error. | Read `error`. Check the credentials. |
 | `command_rejected` | pi refused the command. | Read `error`. Check `pi --help`. |
 | `lane_dead` | The child exited. | Read the log. Start a new lane. |
+| `stop_failed` | The child is still alive after every signal. | Read the log, then end the process by hand. |
 | `lane_not_found` | No lane with that id. | Call `status`. |
 | `lane_limit_reached` | Four lanes are open. | Stop one. |
 | `session_locked` | Another lane owns the session file. | Use that lane, or a new id. |

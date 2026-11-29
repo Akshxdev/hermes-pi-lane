@@ -150,7 +150,7 @@ Read [`docs/design.md`](docs/design.md) if you want the details.
 If you change the code, run these commands:
 
 ```bash
-python -m pytest -q                    # 76 tests, no model call
+python -m pytest -q                    # 84 tests, no model call
 hermes plugins validate .              # manifest and safety checks
 hermes plugins doctor .                # import and registration
 ```
