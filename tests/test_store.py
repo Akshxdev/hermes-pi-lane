@@ -133,10 +133,11 @@ def test_the_lane_cap_does_not_block_a_delegation(
         store.stop_all()
 
 
-def test_stop_on_an_orphan_clears_it(store_module, tmp_path):
+def test_stop_does_not_kill_a_recycled_pid(store_module, tmp_path):
     data = tmp_path / "data"
     data.mkdir(parents=True)
-    # A real live process, in its own group so the kill stays contained.
+    # A live process that is not pi. The ledger outlives a reboot, so this is
+    # what a reused pid looks like on the next start.
     child = subprocess.Popen(["sleep", "30"], start_new_session=True)
     try:
         (data / "lanes.json").write_text(
@@ -152,7 +153,49 @@ def test_stop_on_an_orphan_clears_it(store_module, tmp_path):
         store = store_module.LaneStore(data)
         assert len(store.orphans()) == 1
         result = store.stop("pi-old")
-        assert result["orphan"] is True
+        assert result["stopped"] is False
+        assert result["killed"] is False
+        assert child.poll() is None, "an unrelated process must survive"
+        assert len(store.orphans()) == 1, "the entry stays visible"
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def _wait_for_exec(pid: int, name: bytes = b"pi") -> None:
+    """Wait until the child has replaced bash with the named program."""
+    import time
+
+    for _ in range(200):
+        try:
+            raw = open(f"/proc/{pid}/cmdline", "rb").read()
+        except OSError:
+            return
+        if raw.startswith(name + b"\0"):
+            return
+        time.sleep(0.02)
+
+
+def test_stop_kills_an_orphan_that_is_still_pi(store_module, tmp_path):
+    data = tmp_path / "data"
+    data.mkdir(parents=True)
+    child = subprocess.Popen(
+        ["bash", "-c", "exec -a pi sleep 30"], start_new_session=True
+    )
+    try:
+        _wait_for_exec(child.pid)
+        (data / "lanes.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "lanes": {},
+                    "orphans": {"pi-old": {"lane_id": "pi-old", "pid": child.pid}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        store = store_module.LaneStore(data)
+        result = store.stop("pi-old")
         assert result["killed"] is True
         assert store.orphans() == []
         child.wait(timeout=5)

@@ -54,10 +54,43 @@ _SECRET_PATTERNS = (
     (re.compile(rb"gho_[A-Za-z0-9]{20,}"), b"[redacted]"),
     (re.compile(rb"github_pat_[A-Za-z0-9_]{20,}"), b"[redacted]"),
     (re.compile(rb"AKIA[0-9A-Z]{16}"), b"[redacted]"),
+    (re.compile(rb"AIza[0-9A-Za-z_\-]{35}"), b"[redacted]"),
+    (re.compile(rb"xox[baprs]-[0-9A-Za-z\-]{10,}"), b"[redacted]"),
+    (re.compile(rb"glpat-[0-9A-Za-z_\-]{20,}"), b"[redacted]"),
+    (re.compile(rb"npm_[A-Za-z0-9]{30,}"), b"[redacted]"),
+    (re.compile(rb"hf_[A-Za-z0-9]{20,}"), b"[redacted]"),
+    (re.compile(rb"gh[usr]_[A-Za-z0-9]{20,}"), b"[redacted]"),
+    (re.compile(rb"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), b"[redacted]"),
+    # An env dump or a dotenv line: AWS_SECRET_ACCESS_KEY=..., OPENAI_API_KEY=...
+    (
+        re.compile(
+            rb"(?i)\b[A-Z0-9_]*(?:API_?KEY|ACCESS_KEY|PRIVATE_KEY|SECRET|TOKEN|PASSWORD|CREDENTIALS?)"
+            rb"\s*=\s*[^\s\"']{6,}"
+        ),
+        b"[redacted]",
+    ),
+    # Credentials in a URL: postgres://user:pass@host
+    (re.compile(rb"([a-z][a-z0-9+.\-]*://[^/\s:@]+:)[^/\s@]+(@)"), rb"\1[redacted]\2"),
+    # A private key block, which can span many lines inside one JSON string.
+    (
+        re.compile(
+            rb"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+            re.S,
+        ),
+        b"[redacted]",
+    ),
     (re.compile(rb"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]{16,}"), rb"\1[redacted]"),
     (
         re.compile(
             rb'(?i)("(?:api_?key|token|secret|password|authorization)"\s*:\s*")[^"]{8,}(")'
+        ),
+        rb"\1[redacted]\2",
+    ),
+    (
+        # OAuth responses use names like access_token and client_secret; the
+        # narrow rule above missed every one of them.
+        re.compile(
+            rb'(?i)("[A-Za-z0-9_\-]*(?:api_?key|token|secret|password|authorization)"\s*:\s*")[^"]{8,}(")'
         ),
         rb"\1[redacted]\2",
     ),
@@ -99,7 +132,7 @@ def _cap(text: str, limit: int = config.MAX_RETURN_CHARS) -> str:
     head = text[: limit // 2]
     tail = text[-limit // 2 :]
     omitted = len(text) - len(head) - len(tail)
-    return f"{head}\n\n... [{omitted} characters omitted; read the log file for the full text] ...\n\n{tail}"
+    return f"{head}\n\n... [{omitted} characters omitted] ...\n\n{tail}"
 
 
 def _now() -> str:
@@ -511,7 +544,15 @@ class Lane:
                     if record is None:
                         self._log_raw(line, kind="unparsed")
                         continue
-                    self._handle(record)
+                    try:
+                        self._handle(record)
+                    except Exception as exc:  # a garbage record must not kill the reader
+                        self._log_raw(
+                            f"record skipped: {type(exc).__name__}: {exc}".encode(
+                                "utf-8", "replace"
+                            ),
+                            kind="unparsed",
+                        )
                 if self._splitter.take_overflow():
                     self._record_event(
                         {
@@ -675,7 +716,11 @@ class Lane:
                             self.last_stop_reason = stop_reason
                         error_message = message.get("errorMessage")
                         if isinstance(error_message, str) and error_message:
-                            self.last_error_message = error_message[:2000]
+                            # Redact at capture: the same string reaches the
+                            # tool result, and that reaches the transcript.
+                            self.last_error_message = redact(
+                                error_message[:2000].encode("utf-8", "replace")
+                            ).decode("utf-8", "replace")
                         usage = _collect_usage(message)
                         for key in self.tokens:
                             self.tokens[key] += usage.get(key, 0)
@@ -693,9 +738,9 @@ class Lane:
             elif kind == "agent_settled":
                 self.settled_gen = max(self.run_gen, self.settled_gen)
                 self.last_aborted = bool(record.get("aborted"))
-                # A prompt that was admitted but never started must not leave
-                # the lane looking busy forever.
-                self._pending_runs = 0
+                # Release only the prompt that this settle closes. Zeroing the
+                # counter would drop a second admitted prompt on the floor.
+                self._pending_runs = max(0, self._pending_runs - 1)
                 if self._text_parts and not self._last_text:
                     self._last_text = "".join(self._text_parts)
                 summary["aborted"] = self.last_aborted
@@ -770,12 +815,19 @@ class Lane:
             self._pending_runs += 1
             self._cond.notify_all()
         try:
-            return self.command(command, timeout)
+            data = self.command(command, timeout)
         except BaseException:
             with self._cond:
                 self._pending_runs = max(0, self._pending_runs - 1)
                 self._cond.notify_all()
             raise
+        if isinstance(data, dict) and data.get("disposition") == "handled":
+            # An extension consumed the prompt, so no run starts and no
+            # agent_settled arrives. Without this, the lane looks busy forever.
+            with self._cond:
+                self._pending_runs = max(0, self._pending_runs - 1)
+                self._cond.notify_all()
+        return data
 
     def steer(self, message: str, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
         return self.command({"type": "steer", "message": message}, timeout)
@@ -1001,7 +1053,14 @@ class Lane:
         self._join_threads()
         self.close_pipes()
         self.close_log()
-        result = {"stopped": True, "exit_code": code, "forced": forced}
+        alive = self.proc.poll() is None
+        result = {"stopped": not alive, "exit_code": code, "forced": forced}
+        if alive:
+            # Every signal was ignored or refused. Saying "stopped" here would
+            # let the store drop the only handle to a live child.
+            result["alive"] = True
+            result["pid"] = self.pid
+            result["note"] = "The child is still alive after every signal."
         if killed:
             result["killed"] = True
         return result

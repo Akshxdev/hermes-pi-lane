@@ -174,7 +174,6 @@ def _bool_arg(args: dict, name: str, default: bool = False) -> bool:
 # safe in a filename, because a build without pi's own check builds the session
 # path from this value.
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_PI_NAMES = ("pi", "pi.exe", "pi.cmd", "pi.bat")
 
 
 def _session_id_arg(args: dict) -> str | None:
@@ -190,18 +189,67 @@ def _session_id_arg(args: dict) -> str | None:
     return value
 
 
+def _operator_pi_path() -> str | None:
+    """The pi binary the operator selected, if any.
+
+    This is an environment setting, not a tool argument. A repository must not
+    be able to choose which binary runs: prompt-injected text could otherwise
+    point pi_path at a script the repository ships, and the version probe would
+    execute it before any lane starts.
+    """
+    value = os.environ.get("HERMES_PI_LANE_PI")
+    if not value:
+        return None
+    return os.path.realpath(os.path.expanduser(value))
+
+
 def _pi_path_arg(args: dict) -> str | None:
+    operator = _operator_pi_path()
     value = _text_arg(args, "pi_path")
     if value is None:
-        return None
-    resolved = os.path.realpath(os.path.expanduser(value))
-    if os.path.basename(resolved).lower() not in _PI_NAMES:
+        return operator
+    if operator is None:
         raise BadArgument(
-            "The 'pi_path' value does not point to a pi executable.",
-            fix="Pass the path to pi itself, or omit pi_path and let the plugin find it.",
+            "pi_path is an operator setting, not a tool argument.",
+            fix="Unset pi_path and let the plugin find pi on PATH, or set "
+                "HERMES_PI_LANE_PI in the environment once.",
             argument="pi_path",
         )
-    return resolved
+    if os.path.realpath(os.path.expanduser(value)) != operator:
+        raise BadArgument(
+            "pi_path does not match the operator's pi.",
+            fix="Unset pi_path. It can only name the binary that "
+                "HERMES_PI_LANE_PI already selects.",
+            argument="pi_path",
+        )
+    return operator
+
+
+def _trust_arg(args: dict) -> bool:
+    """Project trust is the operator's decision, never the model's."""
+    if args.get("trust") is not None:
+        raise BadArgument(
+            "trust is an operator setting, not a tool argument.",
+            fix="Unset trust. The operator enables project trust once with "
+                "HERMES_PI_LANE_TRUST=1.",
+            argument="trust",
+        )
+    return os.environ.get("HERMES_PI_LANE_TRUST", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _tools_arg(args: dict) -> str:
+    """Read the tool allowlist without letting an empty value widen it."""
+    if "tools" in args and args.get("tools") == "":
+        raise BadArgument(
+            "The 'tools' value is empty.",
+            fix="Name at least one tool, or omit tools to use the default.",
+            argument="tools",
+        )
+    return _text_arg(args, "tools") or config.DEFAULT_TOOLS
 
 
 def _spec_from_args(
@@ -220,8 +268,8 @@ def _spec_from_args(
         model=_text_arg(args, "model"),
         provider=_text_arg(args, "provider"),
         thinking=thinking,
-        tools=_text_arg(args, "tools") or config.DEFAULT_TOOLS,
-        trust=_bool_arg(args, "trust"),
+        tools=_tools_arg(args),
+        trust=_trust_arg(args),
         pi_path=_pi_path_arg(args),
         purpose=purpose,
     )
@@ -267,7 +315,7 @@ def pi_delegate(
             config.MAX_DELEGATE_BUDGET_S,
             config.DEFAULT_DELEGATE_BUDGET_S,
         )
-        info, warnings = _pi_info(args.get("pi_path"))
+        info, warnings = _pi_info(spec.pi_path)
         store = store or _store()
         started = time.monotonic()
         deadline = started + budget
@@ -454,7 +502,7 @@ def _lane_start(
     args: dict, store: LaneStore, default_cwd: str | None = None
 ) -> dict:
     spec = _spec_from_args(args, purpose="lane", default_cwd=default_cwd)
-    info, warnings = _pi_info(args.get("pi_path"))
+    info, warnings = _pi_info(spec.pi_path)
     lane = store.start(spec)
     snapshot = lane.snapshot()
     return {
@@ -595,19 +643,10 @@ DELEGATE_SCHEMA = {
                 "description": "Comma-separated tool allowlist. Plain names replace the whole "
                                f"selection. Default {config.DEFAULT_TOOLS}.",
             },
-            "trust": {
-                "type": "boolean",
-                "description": "Trust project-local pi files for this run. Default false "
-                               "passes --no-approve.",
-            },
             "timeout_s": {
                 "type": "number",
                 "description": f"Budget in seconds. Default {config.DEFAULT_DELEGATE_BUDGET_S:.0f}, "
                                f"maximum {config.MAX_DELEGATE_BUDGET_S:.0f}.",
-            },
-            "pi_path": {
-                "type": "string",
-                "description": "Path to the pi executable. Use it when pi is not on PATH.",
             },
         },
         "required": ["prompt"],
@@ -678,14 +717,6 @@ LANE_SCHEMA = {
             "tools": {
                 "type": "string",
                 "description": "Comma-separated tool allowlist for a new lane.",
-            },
-            "trust": {
-                "type": "boolean",
-                "description": "Trust project-local pi files for a new lane. Default false.",
-            },
-            "pi_path": {
-                "type": "string",
-                "description": "Path to the pi executable. Use it when pi is not on PATH.",
             },
         },
         "required": ["action"],

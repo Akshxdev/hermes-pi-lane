@@ -109,3 +109,37 @@ already fixed by the second round. Four were real, and the test count is 67.
 - `pi-coding-agent`, the earlier standalone skill that drove pi through the
   terminal, was deleted. Two skills with the same trigger pointed at different
   mechanisms, and the old one bypassed session locking, steering and the log.
+
+### Security audit before release
+
+Three independent reviews plus a privacy scan, run before the repository went
+public. 75 tests.
+
+- `pi_path` and `trust` are no longer tool arguments. The version probe used to
+  execute any file named `pi` that a tool call named, so prompt-injected text
+  from a repository runs its own script before a lane starts. The binary
+  and project trust are now environment settings: `HERMES_PI_LANE_PI` and
+  `HERMES_PI_LANE_TRUST`. A tool call that names either is refused.
+- The redactor now catches private key blocks, `KEY=value` dumps, credentials in
+  a URL, Google, Slack, GitLab, npm, Hugging Face and GitHub App tokens, JWTs,
+  and OAuth key names such as `access_token` and `client_secret`. Before this,
+  15 of 17 tested shapes reached disk in clear text.
+- A provider error message is redacted at capture. It used to be redacted in the
+  log and verbatim in the tool result.
+- A prompt answered `disposition: handled` now releases the lane. It used to
+  leave the lane looking busy forever.
+- `agent_settled` releases one admitted prompt instead of zeroing the counter,
+  so a second admitted prompt is not lost.
+- A malformed record no longer kills the reader thread. A deeply nested record
+  raised `RecursionError` outside the handler, which left a running child with
+  no reader.
+- `stop` checks that the child is gone before it reports success, and the store
+  keeps a lane that is still alive instead of dropping the only handle to it.
+- An orphan is signalled only when `/proc/<pid>/cmdline` still names a pi
+  binary, and never when it shares the plugin's process group. The ledger
+  outlives a reboot, so a reused pid otherwise receives SIGKILL.
+- The ledger is written `0600` in a `0700` directory, with `fsync` before the
+  rename.
+- An empty `tools` value is refused. It used to fall through to the default
+  `read,bash,edit,write`, so a caller trying to restrict tools got the widest
+  set.

@@ -54,11 +54,12 @@ def test_data_dir_follows_the_profile(tools_module, monkeypatch, tmp_path):
     assert path == str(tmp_path / "profile-home" / "plugin-data" / "hermes-pi-lane")
 
 
-def test_both_schemas_declare_pi_path(ctx):
+def test_the_schemas_keep_operator_settings_out(ctx):
     for name, tool in ctx.tools.items():
         parameters = tool["schema"]["parameters"]
-        assert "pi_path" in parameters["properties"], name
-        assert parameters.get("additionalProperties") is False
+        assert parameters.get("additionalProperties") is False, name
+        assert "pi_path" not in parameters["properties"], name
+        assert "trust" not in parameters["properties"], name
 
 
 def test_a_fault_after_the_id_is_chosen_returns_it(ctx, tools_module, fake_pi):
@@ -123,12 +124,9 @@ def test_delegate_names_a_missing_directory(ctx, tools_module, fake_pi):
     assert out["fix"]
 
 
-def test_delegate_names_a_missing_binary(ctx, tools_module, tmp_path):
-    out = json.loads(
-        tools_module.pi_delegate(
-            {"prompt": "go", "cwd": str(tmp_path), "pi_path": "/nonexistent/pi"}
-        )
-    )
+def test_delegate_names_a_missing_binary(ctx, tools_module, tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_PI_LANE_PI", "/nonexistent/pi")
+    out = json.loads(tools_module.pi_delegate({"prompt": "go", "cwd": str(tmp_path)}))
     assert out["code"] == "pi_not_found"
     assert "npm install" in out["fix"]
 
@@ -193,20 +191,18 @@ def test_a_second_prompt_during_a_run_is_refused(
         tools_module.pi_lane({"action": "stop", "lane_id": lane_id})
 
 
-def test_string_false_does_not_enable_trust(tools_module, tmp_path):
-    spec = tools_module._spec_from_args(
-        {"cwd": str(tmp_path), "trust": "false"}, purpose="delegate"
-    )
+def test_trust_is_off_by_default(tools_module, tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMES_PI_LANE_TRUST", raising=False)
+    spec = tools_module._spec_from_args({"cwd": str(tmp_path)}, purpose="delegate")
     assert spec.trust is False
     argv = spec.argv("/usr/bin/pi")
     assert "--no-approve" in argv
     assert "--approve" not in argv
 
 
-def test_string_true_enables_trust(tools_module, tmp_path):
-    spec = tools_module._spec_from_args(
-        {"cwd": str(tmp_path), "trust": "true"}, purpose="delegate"
-    )
+def test_the_operator_can_enable_trust(tools_module, tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_PI_LANE_TRUST", "1")
+    spec = tools_module._spec_from_args({"cwd": str(tmp_path)}, purpose="delegate")
     assert spec.trust is True
     assert "--approve" in spec.argv("/usr/bin/pi")
 
@@ -341,6 +337,81 @@ def test_a_non_numeric_timeout_is_refused(ctx, tools_module, fake_pi, tmp_path):
     )
     assert out["status"] == "error"
     assert out["code"] == "bad_argument"
+
+
+def test_pi_path_is_refused_when_the_operator_set_no_binary(tools_module, tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMES_PI_LANE_PI", raising=False)
+    with pytest.raises(Exception) as caught:
+        tools_module._spec_from_args(
+            {"cwd": str(tmp_path), "pi_path": str(tmp_path / "pi")}, purpose="delegate"
+        )
+    assert getattr(caught.value, "code", "") == "bad_argument"
+
+
+def test_pi_path_must_match_the_operator_binary(tools_module, tmp_path, fake_pi):
+    with pytest.raises(Exception) as caught:
+        tools_module._spec_from_args(
+            {"cwd": str(tmp_path), "pi_path": str(tmp_path / "other" / "pi")},
+            purpose="delegate",
+        )
+    assert getattr(caught.value, "code", "") == "bad_argument"
+
+
+def test_the_operator_binary_is_used_when_pi_path_is_absent(tools_module, tmp_path, fake_pi):
+    spec = tools_module._spec_from_args({"cwd": str(tmp_path)}, purpose="delegate")
+    assert spec.pi_path == fake_pi
+
+
+def test_trust_is_refused_as_a_tool_argument(tools_module, tmp_path, fake_pi):
+    with pytest.raises(Exception) as caught:
+        tools_module._spec_from_args({"cwd": str(tmp_path), "trust": True}, purpose="delegate")
+    assert getattr(caught.value, "code", "") == "bad_argument"
+
+
+def test_an_empty_tools_value_does_not_widen_the_allowlist(tools_module, tmp_path, fake_pi):
+    with pytest.raises(Exception) as caught:
+        tools_module._spec_from_args({"cwd": str(tmp_path), "tools": ""}, purpose="delegate")
+    assert getattr(caught.value, "code", "") == "bad_argument"
+
+
+def test_the_redactor_catches_the_shapes_tool_output_produces(engine):
+    samples = [
+        b"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        b"postgres://app:s3cretPass@db.internal:5432/prod",
+        b"xoxb-1234567890-abcdefghij",
+        b"AIzaSyD-1234567890abcdefghijklmnopqrstuvw",
+        b"glpat-AbCdEfGhIjKlMnOpQrSt",
+        b"npm_0123456789abcdefghijklmnopqrstuvwxyz",
+        b"hf_0123456789abcdefghij",
+        b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----",
+        b'{"access_token": "abcdefghijklmno"}',
+        b'{"client_secret":"abcdefghijklmnop"}',
+        b"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.abcdefghijklmnop",
+    ]
+    for sample in samples:
+        out = engine.redact(sample)
+        assert b"[redacted]" in out, sample
+        assert sample not in out, sample
+
+
+def test_a_handled_prompt_does_not_wedge_the_lane(
+    ctx, tools_module, fake_pi, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "handled")
+    started = json.loads(
+        tools_module.pi_lane({"action": "start", "cwd": str(tmp_path)})
+    )
+    lane_id = started["lane_id"]
+    out = json.loads(
+        tools_module.pi_lane(
+            {"action": "send", "lane_id": lane_id, "message": "go"}
+        )
+    )
+    assert out["status"] == "ok"
+    status = json.loads(
+        tools_module.pi_lane({"action": "status", "lane_id": lane_id})
+    )
+    assert status["lane"]["state"] == "idle", "a handled prompt must release the lane"
 
 
 def test_the_version_is_the_same_in_every_file(pkg, root):
