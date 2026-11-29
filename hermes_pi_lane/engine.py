@@ -502,10 +502,16 @@ class Lane:
                 self._results.pop(command_id, None)
         if record is None:
             if self.dead:
+                # Without the child's own last words, "died before it answered"
+                # hides the real cause: an unknown provider, a bad key, a
+                # missing model. stderr is already redacted at capture.
+                tail = " ".join(list(self.stderr_tail)[-3:]).strip()
+                detail = f" pi said: {tail}" if tail else ""
                 raise LaneDead(
-                    f"Lane {self.lane_id} died before it answered {command_name!r}.",
-                    fix="Read the lane logs, then start a new lane or resume the session "
-                        "with pi_delegate.",
+                    f"Lane {self.lane_id} died before it answered {command_name!r}.{detail}",
+                    fix="If this is a provider or credential fault, run "
+                        "`pi auth check --provider <name> --json`. Then start a "
+                        "new lane, or resume the session with pi_delegate.",
                     lane=self.lane_id,
                     reason=self.dead_reason,
                 )

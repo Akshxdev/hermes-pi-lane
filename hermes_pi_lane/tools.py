@@ -262,11 +262,20 @@ def _spec_from_args(
             fix=f"Use one of: {', '.join(THINKING)}.",
             argument="thinking",
         )
+    model = _text_arg(args, "model")
+    provider = _text_arg(args, "provider")
+    if provider and not model:
+        raise BadArgument(
+            "pi refuses a provider without a model.",
+            fix="Pass model as well, for example model='deepseek/deepseek-v4.1-flash', "
+                "or drop provider and let pi use its own configuration.",
+            argument="provider",
+        )
     return LaneSpec(
         cwd=_cwd_arg(args, default_cwd),
         session_id=_session_id_arg(args),
-        model=_text_arg(args, "model"),
-        provider=_text_arg(args, "provider"),
+        model=model,
+        provider=provider,
         thinking=thinking,
         tools=_tools_arg(args),
         trust=_trust_arg(args),
