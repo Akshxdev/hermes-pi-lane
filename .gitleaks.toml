@@ -1,0 +1,15 @@
+# gitleaks configuration for hermes-pi-lane.
+#
+# The plugin ships a redactor, so its tests must hold strings that look like
+# real credentials. Those strings are synthetic. They are not valid keys and
+# they grant no access. The allowlist covers only the two test files that hold
+# the fixture corpus, so a real secret committed anywhere else is reported.
+
+title = "hermes-pi-lane"
+
+[allowlist]
+description = "Synthetic credential fixtures for the redaction tests."
+paths = [
+  '''tests/test_engine\.py''',
+  '''tests/test_tools\.py''',
+]

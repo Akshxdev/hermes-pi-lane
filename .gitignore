@@ -9,6 +9,7 @@
 !/.gitattributes
 !/.github/
 !/.editorconfig
+!/.gitleaks.toml
 !/plugin.yaml
 !/pytest.ini
 !/assets/
