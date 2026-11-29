@@ -96,3 +96,16 @@ already fixed by the second round. Four were real, and the test count is 67.
 - A steer or follow-up on an idle lane was accepted and silently dropped by pi.
   It is now refused, with a fix that names `prompt`.
 - A non-numeric `timeout_s` silently became the default. It is now refused.
+
+### The /pi command
+
+- The plugin registers one in-session command, `/pi <task>`. It runs one task
+  through `pi_delegate` and returns the text, the time and the session id. With
+  no task it prints the help and the live lanes and starts nothing.
+- Registration is guarded: a host without `register_command` still loads the
+  two tools.
+- The README said "You do not type a command or a tool call". That was true for
+  the normal path but it read as if a command is impossible. It now says that
+  asking in words is one way and `/pi` is the other.
+- The bundle still holds one skill, `pi-lane`, so both tools come from one
+  place.

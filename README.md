@@ -23,8 +23,21 @@
 You ask Hermes for a coding job. Hermes gives the job to pi, and pi works in your
 repository.
 
-You do not type a command or a tool call. Ask in your own words. Hermes chooses
+You do not have to type a command. Ask in your own words, and Hermes chooses
 the shape and calls the tool for you.
+
+You can also call pi yourself:
+
+| You type | What happens |
+| :--- | :--- |
+| `/pi fix the failing test in tests/test_api.py` | pi runs that one task and returns the result. |
+| `/pi` | Shows the command help and the live lanes. Nothing runs. |
+
+Both ways reach the same engine. The command is for the times when you want to
+start pi yourself, without a model in between.
+
+The plugin registers one skill, `pi-lane`. The skill teaches Hermes which of the
+two tools to use, so both shapes come from one place.
 
 ## What you can ask for
 
@@ -38,8 +51,9 @@ Three things follow from that:
 
 - **The answer comes back with evidence.** You get the final text, the tool count
   and the token count.
-- **A long job does not hold up the chat.** Hermes starts the run, then reports
-  status when you ask.
+- **A long job does not hold up the chat.** For a live lane, Hermes starts the
+  run, then reports status when you ask. `/pi` waits for the task to finish, so
+  use a lane when you want to watch the work.
 - **You can stop a run that goes off course.** A correction reaches pi before its
   next step, so the work in flight is not lost.
 
@@ -68,7 +82,8 @@ Three things follow from that:
    ```
 
 The doctor command reports two tools. The tools appear in a new session, not in
-the current one.
+the current one. The same session also gains the `/pi` command and the `pi-lane`
+skill.
 
 ## Requirements
 

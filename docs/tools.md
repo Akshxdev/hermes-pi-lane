@@ -121,6 +121,23 @@ the refusal names the lane that holds it.
 | `protocol_error` | A protocol fault. | Report it with the log path. |
 | `internal_error` | An unexpected fault. | Report it with the log path. |
 
+## Slash command
+
+The plugin registers one in-session command, `/pi`.
+
+| Input | Result |
+| :--- | :--- |
+| `/pi <task>` | Runs one task through `pi_delegate` and returns the text, the time and the session id. |
+| `/pi` | Prints the help and the live lanes. It starts nothing. |
+
+`/pi` blocks until the task settles, because a command has no place to report
+later. For a run you must watch or correct, use `pi_lane` instead. The command
+and the tools share one store, so a lane started by the tool appears in `/pi`
+and the other way round.
+
+The command is registered only when the host provides `register_command`. On a
+host without it, the plugin still loads and the two tools still work.
+
 ## Logs
 
 A lane writes every RPC record to a JSONL file under

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 
 import pytest
@@ -13,11 +14,20 @@ class FakeCtx:
         self.data_dir = str(data_dir)
         self._cwd = str(cwd) if cwd else None
         self.tools = {}
+        self.commands = {}
         self.unload = []
         self.skill = None
 
     def register_tool(self, **kwargs):
         self.tools[kwargs["name"]] = kwargs
+
+    def register_command(self, name, handler, description="", args_hint="", argument_mode=None):
+        self.commands[name] = {
+            "handler": handler,
+            "description": description,
+            "args_hint": args_hint,
+            "argument_mode": argument_mode,
+        }
 
     def plugin_data_dir(self, *args):
         return self.data_dir
@@ -341,6 +351,25 @@ def test_a_non_numeric_timeout_is_refused(ctx, tools_module, fake_pi, tmp_path):
     )
     assert out["status"] == "error"
     assert out["code"] == "bad_argument"
+
+
+def test_the_slash_command_is_registered(ctx):
+    assert "pi" in ctx.commands, "the explicit way in must exist"
+    assert ctx.commands["pi"]["args_hint"] == "<task>"
+
+
+def test_the_slash_command_without_a_task_runs_nothing(ctx):
+    reply = ctx.commands["pi"]["handler"]("")
+    assert "/pi <task>" in reply
+    assert "Ask in your own words" in reply
+
+
+def test_the_slash_command_runs_one_task(ctx, fake_pi, monkeypatch):
+    monkeypatch.setenv("PATH", os.path.dirname(fake_pi) + os.pathsep + os.environ.get("PATH", ""))
+    reply = ctx.commands["pi"]["handler"]("say hello")
+    assert "pi: ok" in reply
+    assert "FAKE_OK" in reply
+    assert "session:" in reply
 
 
 def test_the_version_is_the_same_in_every_file(pkg, root):
