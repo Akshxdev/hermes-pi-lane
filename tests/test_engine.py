@@ -206,6 +206,56 @@ def test_a_new_run_clears_the_previous_text(engine, fake_pi, tmp_path, monkeypat
         lane.stop()
 
 
+def test_a_private_key_flood_is_redacted_in_linear_time(engine):
+    """An unterminated block used to make the scan quadratic.
+
+    A hostile repository can print megabytes of BEGIN markers. The old lazy
+    pattern restarted at every marker, so one record could hold the reader
+    thread for hours and stop the lane draining.
+    """
+    import time
+
+    flood = b"-----BEGIN PRIVATE KEY-----" * 5000  # about 135 KiB
+    began = time.monotonic()
+    out = engine.redact(flood)
+    elapsed = time.monotonic() - began
+    assert out == b"[redacted]", "an unterminated block must not survive"
+    assert elapsed < 2.0, f"redaction took {elapsed:.2f}s for {len(flood)} bytes"
+
+
+def test_the_run_delta_starts_when_the_run_starts(engine, fake_pi, tmp_path, monkeypatch):
+    """A steer or follow-up must not rebase the counters mid-run."""
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    lane = make_lane(engine, fake_pi, tmp_path)
+    try:
+        lane.tokens["total"] = 100
+        lane.tool_calls = 3
+        lane.begin_run()
+        lane._record_event({"type": "agent_start"})
+        lane.tokens["total"] = 140
+        lane.tool_calls = 5
+        lane._record_event({"type": "agent_settled", "aborted": False})
+        out = lane._settle_result(True, None)
+        assert out["tokens_run"]["total"] == 40
+        assert out["tool_calls_run"] == 2
+    finally:
+        lane.stop()
+
+
+def test_a_queued_follow_up_is_not_reported_idle(engine, fake_pi, tmp_path, monkeypatch):
+    """A follow-up queued before agent_start must hold the lane busy."""
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "echo")
+    lane = make_lane(engine, fake_pi, tmp_path)
+    try:
+        lane.command = lambda command, timeout=None: {"type": "response", "success": True}
+        lane.follow_up("later")
+        assert lane._pending_runs == 1, "a queued follow-up must not read as idle"
+        lane._record_event({"type": "agent_start"})
+        assert lane._pending_runs == 0
+    finally:
+        lane.stop()
+
+
 def test_redaction_catches_a_secret_inside_nested_json(engine):
     record = {"type": "message_end", "message": {"content": '{"api_key": "abcd1234efgh5678"}'}}
     out = engine._redact_obj(record)

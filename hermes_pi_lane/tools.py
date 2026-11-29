@@ -460,7 +460,18 @@ def pi_lane(
         if action == "stop":
             # stop must reach an orphan, and store.get cannot resolve one.
             result = store.stop(lane_id)
-            return _dumps({"status": "ok", "lane_id": lane_id, **result})
+            # A child that survived every signal is not a success, even though
+            # the call itself returned. Reporting ok here let the caller say
+            # "stopped" while the process was still alive.
+            stopped = bool(result.get("stopped"))
+            payload = {
+                "status": "ok" if stopped else "error",
+                "lane_id": lane_id,
+                **result,
+            }
+            if not stopped:
+                payload["code"] = "stop_failed"
+            return _dumps(payload)
         lane = store.get(lane_id)
         if action == "send":
             return _dumps(_lane_send(args, lane))
@@ -571,13 +582,18 @@ def _lane_send(args: dict, lane) -> dict:
             fix="Use mode=prompt to start a run on an idle lane.",
             lane=lane.lane_id,
         )
-    generation = lane.begin_run()
+    generation: int | None = None
     if mode == "prompt":
+        generation = lane.begin_run()
         data = lane.prompt(message)
     elif mode == "steer":
+        # A steer joins the run in flight. Rebasing the counters here would
+        # report only the part of the run after the steer.
         data = lane.steer(message)
     else:
+        generation = lane.begin_run()
         data = lane.follow_up(message)
+    handled = isinstance(data, dict) and data.get("disposition") == "handled"
     payload = {
         "status": "ok",
         "lane_id": lane.lane_id,
@@ -585,7 +601,13 @@ def _lane_send(args: dict, lane) -> dict:
         "accepted": True,
         "disposition": (data or {}).get("disposition"),
     }
-    if wait_s > 0:
+    if wait_s > 0 and handled:
+        # An extension consumed the message, so no run starts and no settled
+        # event arrives. Waiting would burn the whole budget and then advise a
+        # longer wait that can never succeed.
+        payload["waited"] = True
+        payload["result"] = lane.settle_result(True, "handled")
+    elif wait_s > 0:
         # A steer lands in the current run; a prompt or follow-up starts a new
         # one, so waiting for "idle" would return the previous answer.
         outcome = (

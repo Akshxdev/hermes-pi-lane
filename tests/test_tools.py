@@ -394,6 +394,50 @@ def test_the_redactor_catches_the_shapes_tool_output_produces(engine):
         assert sample not in out, sample
 
 
+def test_the_redactor_catches_the_shapes_it_used_to_miss(engine):
+    samples = [
+        b'{"AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY"}',
+        b'{"x-api-key": "abcdefghijklmnop"}',
+        b'API_KEY="abcdefghijklmnop"',
+        b"postgres://:hunter2hunter2@db.internal/prod",
+        b"HTTPS://app:hunter2hunter2@db.internal/prod",
+    ]
+    for sample in samples:
+        out = engine.redact(sample)
+        assert b"[redacted]" in out, sample
+        assert sample not in out, sample
+
+
+def test_a_handled_prompt_with_a_wait_returns_at_once(
+    ctx, tools_module, fake_pi, tmp_path, monkeypatch
+):
+    """An extension that consumes the prompt must not burn the wait budget."""
+    import time
+
+    monkeypatch.setenv("FAKE_PI_SCENARIO", "handled")
+    started = json.loads(tools_module.pi_lane({"action": "start", "cwd": str(tmp_path)}))
+    lane_id = started["lane_id"]
+    began = time.monotonic()
+    try:
+        out = json.loads(
+            tools_module.pi_lane(
+                {
+                    "action": "send",
+                    "lane_id": lane_id,
+                    "message": "go",
+                    "wait_s": 20,
+                }
+            )
+        )
+    finally:
+        tools_module.pi_lane({"action": "stop", "lane_id": lane_id})
+    elapsed = time.monotonic() - began
+    assert out["status"] == "ok", out
+    assert out["result"]["settled"] is True
+    assert out["result"]["reason"] == "handled"
+    assert elapsed < 5.0, f"a handled prompt burned {elapsed:.1f}s of wait"
+
+
 def test_a_handled_prompt_does_not_wedge_the_lane(
     ctx, tools_module, fake_pi, tmp_path, monkeypatch
 ):
@@ -412,6 +456,27 @@ def test_a_handled_prompt_does_not_wedge_the_lane(
         tools_module.pi_lane({"action": "status", "lane_id": lane_id})
     )
     assert status["lane"]["state"] == "idle", "a handled prompt must release the lane"
+
+
+def test_a_stop_that_leaves_the_child_alive_is_not_reported_ok(tools_module):
+    """The call returned, but the process it had to end is still running."""
+
+    class Store:
+        def stop(self, lane_id):
+            return {
+                "stopped": False,
+                "orphan": True,
+                "killed": False,
+                "pid": 1,
+                "note": "The child is still alive after every signal.",
+            }
+
+    out = json.loads(
+        tools_module.pi_lane({"action": "stop", "lane_id": "pi-x"}, store=Store())
+    )
+    assert out["status"] == "error"
+    assert out["code"] == "stop_failed"
+    assert out["stopped"] is False
 
 
 def test_a_provider_without_a_model_is_refused(tools_module, tmp_path, fake_pi):

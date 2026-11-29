@@ -37,9 +37,9 @@ MAX_LOG_BYTES = 64 * 1024 * 1024
 # Live lane limit.
 MAX_LANES = 4
 
-# pi versions this build was tested against. A tested range is evidence,
-# not a gate: a version outside it gets a warning, never a refusal.
-TESTED_PI = ("0.85.1", "1.7.0")
+# The pi version this build was tested against. A different version gets a
+# warning, never a refusal: the probe reports what it found.
+TESTED_PI = ("1.7.0",)
 PI_PROBE_TIMEOUT_S = 15.0
 
 # A protocol line larger than this is treated as a fault, not buffered.
