@@ -96,8 +96,16 @@ def _cwd_arg(args: dict, default: str | None = None) -> str:
     return cwd
 
 
+_UNREADABLE = object()
+
+
 def _config(ctx, key: str, default=None):
-    """Read one plugin setting, tolerating a host that has no settings API."""
+    """Read one plugin setting, tolerating a host that has no settings API.
+
+    ``_UNREADABLE`` means the host has the API but the read failed. Callers
+    that guard a privilege (trust) must treat that as "off", never as "unset",
+    because an unset key falls back to the deprecated environment variable.
+    """
     getter = getattr(ctx, "get_config", None)
     if not callable(getter):
         return default
@@ -105,7 +113,7 @@ def _config(ctx, key: str, default=None):
         return getter(key, default)
     except Exception:  # a host fault must not turn into a crash
         logger.warning("hermes-pi-lane: could not read the %r setting", key)
-        return default
+        return _UNREADABLE
 
 
 def _session_cwd(ctx) -> str | None:
@@ -125,6 +133,9 @@ def _session_cwd(ctx) -> str | None:
     return str(value) if value else None
 
 
+_ANON_WARNED = False
+
+
 def _identity(ctx, kwargs: dict | None = None) -> tuple[str, str]:
     """The calling turn's identity: (conversation, session).
 
@@ -140,6 +151,14 @@ def _identity(ctx, kwargs: dict | None = None) -> tuple[str, str]:
     conversation = str(kwargs.get("conversation_id") or "").strip()
     session = str(kwargs.get("session_id") or "").strip()
     if not conversation and not session:
+        global _ANON_WARNED
+        if not _ANON_WARNED:
+            _ANON_WARNED = True
+            logger.warning(
+                "hermes-pi-lane: the host supplied no session identity, so this "
+                "caller shares one anonymous lane pool. Hermes 0.23 and later "
+                "pass a conversation id."
+            )
         conversation = "anonymous"
     return conversation, session
 
@@ -236,6 +255,8 @@ def _operator_pi_path(ctx=None) -> str | None:
     process-wide, so one gateway could not hold a different value per profile.
     """
     value = _config(ctx, "pi_path", None)
+    if value is _UNREADABLE:
+        value = None
     if value:
         return os.path.realpath(os.path.expanduser(str(value)))
     legacy = os.environ.get("HERMES_PI_LANE_PI")
@@ -280,6 +301,11 @@ def _trust_arg(args: dict, ctx=None) -> bool:
             argument="trust",
         )
     configured = _config(ctx, "trust", None)
+    if configured is _UNREADABLE:
+        # The host has settings but the read failed. Fail closed: a stale
+        # HERMES_PI_LANE_TRUST in the environment must not approve a project
+        # that the profile says is untrusted.
+        return False
     if configured is not None:
         return _strict_bool(configured, "trust")
     return os.environ.get("HERMES_PI_LANE_TRUST", "").strip().lower() in (
@@ -556,14 +582,23 @@ def pi_lane(
         if action == "logs":
             limit = int(_clamp(args.get("limit"), 1, config.LOG_TAIL_EVENTS, 20))
             recent = list(lane.events)[-limit:]
-            return _dumps({
+            payload = {
                 "status": "ok",
                 "lane_id": lane.lane_id,
-                "log_path": lane.log_path,
                 "events": recent,
-                "stderr_tail": list(lane.stderr_tail)[-20:],
-                "dialogs_cancelled": list(lane.dialogs)[-10:],
-            })
+            }
+            if share and not store.is_owned(lane, owner):
+                # The operator allowed reading another chat's log, not its file
+                # path: the path reaches the whole run, past this limit.
+                payload["note"] = (
+                    "Another session's lane. Events only: the log path and the "
+                    "stderr tail are withheld."
+                )
+            else:
+                payload["log_path"] = lane.log_path
+                payload["stderr_tail"] = list(lane.stderr_tail)[-20:]
+                payload["dialogs_cancelled"] = list(lane.dialogs)[-10:]
+            return _dumps(payload)
         if action == "abort":
             data = lane.abort()
             outcome = lane.wait_idle(10.0)
@@ -852,7 +887,6 @@ LANE_SCHEMA = {
 def register_tools(ctx) -> None:
     global _STORE, _STORE_KEY
     data_dir = _data_dir(ctx)
-    # An operator setting, read once: it is a policy switch, not per call.
     share = _strict_bool(_config(ctx, "share_lanes", False), "share_lanes")
     store = LaneStore(data_dir)
     with _STORE_LOCK:

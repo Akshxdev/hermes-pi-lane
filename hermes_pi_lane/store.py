@@ -323,7 +323,16 @@ class LaneStore:
                     fix="Call pi_lane action=status, then stop one with action=stop, "
                         "or send to a lane you already have.",
                 )
-            total_live = sum(1 for lane in self._lanes.values() if not lane.dead)
+            # Orphans are live pi children too: a crash must not let the next
+            # process admit a fresh set while the old ones still run.
+            orphan_live = sum(
+                1
+                for entry in self._orphans.values()
+                if isinstance(entry.get("pid"), int) and pid_is_alive(entry["pid"])
+            )
+            total_live = (
+                sum(1 for lane in self._lanes.values() if not lane.dead) + orphan_live
+            )
             if total_live >= config.MAX_LANES_TOTAL:
                 raise LaneLimitReached(
                     f"The profile is at its cap of {config.MAX_LANES_TOTAL} live lanes; "
@@ -374,13 +383,25 @@ class LaneStore:
                     self._persist()
                 for orphan in self._orphans.values():
                     if self._orphan_session_key(orphan) == key:
+                        # Attach the id only when the caller already owns it:
+                        # otherwise this refusal is the enumeration oracle the
+                        # rest of the design removes.
+                        owner_visible = _owner_allows(
+                            (
+                                str(orphan.get("owner") or ""),
+                                str(orphan.get("owner_session") or ""),
+                            ),
+                            spec_identity,
+                        )
+                        context = {"session_id": spec.session_id}
+                        if owner_visible:
+                            context["lane"] = orphan.get("lane_id")
                         raise SessionLocked(
-                            f"The session {spec.session_id!r} is held by an orphan lane "
-                            f"{orphan.get('lane_id')!r}.",
+                            f"The session {spec.session_id!r} is held by an orphan lane."
+                            + (f" {orphan.get('lane_id')!r}." if owner_visible else ""),
                             fix="Stop that lane id, then start again. Two pi processes "
                                 "must not write one session file.",
-                            lane=orphan.get("lane_id"),
-                            session_id=spec.session_id,
+                            **context,
                         )
             lane_id = new_lane_id()
             lane = Lane(lane_id, spec, str(self.log_dir / f"{lane_id}.jsonl"))
