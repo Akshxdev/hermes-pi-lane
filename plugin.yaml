@@ -7,7 +7,6 @@ license: MIT
 platforms:
   - linux
   - macos
-  - windows
 tags:
   - coding-agent
   - delegation
@@ -25,3 +24,16 @@ provides_tools:
   - pi_delegate
   - pi_lane
 provides_hooks: []
+config_schema:
+  pi_path:
+    type: str
+    default: ""
+    description: "Full path to the pi binary. Leave empty to use PATH."
+  trust:
+    type: bool
+    default: false
+    description: "Pass --approve, so pi loads project-local settings and extensions. Off by default."
+  share_lanes:
+    type: bool
+    default: false
+    description: "Let other sessions read the status and the log of a lane. Driving a lane always needs its owner."

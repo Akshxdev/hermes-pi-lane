@@ -174,3 +174,23 @@ security changes, a check of every public claim, and a clean install.
   other.
 - The README install command passes `--enable`. Without it the plugin installs
   disabled, and the tools never load.
+
+### Catalog review
+
+The first catalog review asked for two changes, both about a gateway that
+serves more than one session.
+
+- The default working directory is resolved on every call. It was read once at
+  load, so every later session inherited the directory of whichever session
+  loaded the plugin.
+- A lane records the session that started it. `status` lists only that
+  session's lanes, and any action on another session's lane answers
+  `lane_not_found`, like a missing id. `share_lanes` lets the operator open a
+  lane's status and log to other sessions; driving a lane always needs its
+  owner.
+- Two caps replace one: 4 lanes per session and 16 per profile, so one chat
+  cannot take every slot.
+- `pi_path` and `trust` are plugin settings (`config_schema`), not environment
+  variables. The old variables still work and log a deprecation warning.
+- `_data_dir` no longer guesses at `HERMES_HOME`. A host that supplies no data
+  directory gets `data_dir_unavailable`.

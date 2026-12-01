@@ -202,6 +202,9 @@ class LaneSpec:
     trust: bool = False
     pi_path: str | None = None
     purpose: str = "lane"
+    # The session that started the lane, as "profile:conversation". Another
+    # session must not list, read, steer or stop this lane.
+    owner: str = ""
     extra_args: tuple[str, ...] = field(default_factory=tuple)
 
     def argv(self, pi_path: str) -> list[str]:

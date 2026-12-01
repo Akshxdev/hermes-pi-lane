@@ -94,9 +94,10 @@ git worktree add ../repo-lane-b -b lane-b
 ## Safety
 
 - pi has no sandbox. It runs with your permissions.
-- `trust` is a host setting, not an argument. The operator enables it once with
-  `HERMES_PI_LANE_TRUST=1`, and only for a repository whose pi config is read.
-- The agent cannot choose the pi binary either. `HERMES_PI_LANE_PI` sets it.
+- `trust` is a plugin setting, not an argument. The operator enables it once,
+  and only for a repository whose pi config is read.
+- The agent cannot choose the pi binary either. The plugin setting `pi_path`
+  selects it.
 - Narrow `tools` for review work: `read,grep,find,ls`.
 - Do not hand over Hermes-only work. pi has no memory, kanban, cron, or browser
   tools.
