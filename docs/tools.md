@@ -27,7 +27,7 @@ One task, one answer. The call blocks until pi settles or the budget expires.
 
 ### Operator settings
 
-Two settings belong to the person who installs the plugin, not to the model.
+Four settings belong to the person who installs the plugin, not to the model.
 They are plugin settings, so they are per profile. Set them from the Desktop
 Plugins tab, or with `hermes config set`.
 
@@ -36,6 +36,7 @@ Plugins tab, or with `hermes config set`.
 | `pi_path` | Absolute path to the pi binary. Leave it empty when pi is on `PATH`. |
 | `trust` | `true` passes `--approve` and lets pi load project-local config and extensions. Default is `false`. |
 | `share_lanes` | `true` lets another session read the status and the log of a lane. Driving a lane always needs its owner. Default is `false`. |
+| `idle_timeout_min` | Stop a lane after this many minutes with no activity. Default is `60`. `0` disables the idle sweep. |
 
 The old `HERMES_PI_LANE_PI` and `HERMES_PI_LANE_TRUST` environment variables
 still work and log a deprecation warning. They are process-wide, so they cannot
@@ -81,13 +82,25 @@ One long-lived pi child in RPC mode. One action per call.
 | `wait` | `lane_id` | Blocks until the run settles, up to `timeout_s`. |
 | `status` | optional `lane_id` | One lane, or every lane plus orphans. |
 | `logs` | `lane_id` | Recent events, the log path, the stderr tail, cancelled dialogs. |
-| `stop` | `lane_id` | Closes stdin, waits, then clears the process group. An orphan is cleared only when its pid still names a pi binary and is outside the plugin's process group; otherwise the call returns `stopped: false` and the orphan stays listed. |
+| `stop` | `lane_id` | Closes stdin, waits, then clears the process group. An orphan is signalled only when its pid still names a pi binary and is outside the plugin's process group. A record that fails that check is cleared without a signal, so it stops holding the session. |
 | `abort` | `lane_id` | Stops the current run and waits for idle. |
 
 A `send` with `wait_s` above zero carries the run outcome under `result`:
 `text`, `settled`, `stop_reason`, `dead`/`dead_reason`, `tokens`/`tokens_run`
 and `tool_calls`/`tool_calls_run`. The `_run` fields are the deltas for that
 run; the others are lane-lifetime totals.
+
+Each lane in `status` carries `idle_s`: the seconds since its last activity.
+A lane that is running is never idle.
+
+### Lane lifetime
+
+- A lane stops after `idle_timeout_min` minutes with no activity. The sweep
+  runs at `start` and at `status`. It adds no background thread.
+- A store ends every lane whose owning Hermes process is gone. A lane owned by
+  another live Hermes process on the same profile is left alone.
+- A lane belongs to the conversation that started it. Another chat cannot see
+  it or drive it.
 
 ### Arguments
 
@@ -121,6 +134,7 @@ run; the others are lane-lifetime totals.
 | Limit | Value | Reason |
 | :--- | :--- | :--- |
 | Live lanes | 4 per session, 16 per profile | Caps long-lived lanes. A delegation does not count against the per-session cap. |
+| Idle lane | 60 minutes, setting | Frees memory and the session file. `0` disables the sweep. |
 | Writers per session | 1 | Two pi processes on one session file corrupt it. |
 | Delegate budget | 240 s default, 360 s maximum | Stays below the Hermes tool deadline of 420 s. |
 | Returned text | 20,000 characters | The full stream stays in the log. |
@@ -161,11 +175,19 @@ JSON text. The log still holds the full run, so treat it as sensitive.
 
 ## Recovery after a crash
 
-The plugin writes every lane to a ledger with its pid. The next load checks each
-pid. A lane whose process is still alive becomes an **orphan**.
+The plugin writes every lane to a ledger with its pid, its process start time,
+the kernel boot id and the process that owns it. The next load checks each
+record:
 
-The plugin never adopts an orphan. It has no pipe to that process. Call `status`
-to list orphans.
+- A record from an earlier boot is cleared. Its pid means nothing now.
+- A record whose process is gone is cleared.
+- A record whose process is alive and belongs to another live Hermes process is
+  left alone. That process owns the lane.
+- Every other live record is a crash leftover. The plugin sends SIGTERM, waits
+  0.3 s, then sends SIGKILL to its process group. No pipe can drive that lane
+  again.
+
+The plugin never adopts an orphan. It has no pipe to that process.
 
 ## Version policy
 
