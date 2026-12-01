@@ -888,7 +888,21 @@ def register_tools(ctx) -> None:
     global _STORE, _STORE_KEY
     data_dir = _data_dir(ctx)
     share = _strict_bool(_config(ctx, "share_lanes", False), "share_lanes")
-    store = LaneStore(data_dir)
+    # The idle timeout is an operator setting. A bad value must not stop the
+    # plugin: fall back to the default and say so in the log.
+    raw_timeout = _config(ctx, "idle_timeout_min", config.DEFAULT_IDLE_TIMEOUT_MIN)
+    if raw_timeout is _UNREADABLE:
+        raw_timeout = config.DEFAULT_IDLE_TIMEOUT_MIN
+    try:
+        idle_minutes = max(0, int(str(raw_timeout)))
+    except (TypeError, ValueError):
+        logger.warning(
+            "hermes-pi-lane: invalid idle_timeout_min %r; using %s",
+            raw_timeout,
+            config.DEFAULT_IDLE_TIMEOUT_MIN,
+        )
+        idle_minutes = config.DEFAULT_IDLE_TIMEOUT_MIN
+    store = LaneStore(data_dir, idle_timeout_s=idle_minutes * 60)
     with _STORE_LOCK:
         # Only a second registration for the same directory is a reload. A host
         # that serves several profiles must not have them stop each other.

@@ -298,6 +298,10 @@ class Lane:
         self.pid: int = 0
         self.pgid: int = 0
         self.started_at: str = _now()
+        # Wall-clock time of the last sign of life. The store reads this to
+        # stop a lane that nobody has used for too long. It is deliberately
+        # wall clock, not monotonic: the ledger outlives a process.
+        self.last_active: float = time.time()
 
         self._write_q: queue.Queue = queue.Queue(maxsize=64)
         self._writer: threading.Thread | None = None
@@ -708,6 +712,9 @@ class Lane:
         )
 
     def _record_event(self, record: dict) -> None:
+        # Any event is proof of life, even a dialog that is about to be
+        # cancelled. The idle sweep must never stop a lane that is working.
+        self.touch()
         kind = record.get("type") or ""
         summary = {"at": _now(), "type": kind}
         with self._cond:
@@ -840,6 +847,7 @@ class Lane:
 
     def prompt(self, message: str, *, behavior: str | None = None,
                timeout: float = config.PROMPT_TIMEOUT_S) -> dict:
+        self.touch()
         command: dict = {"type": "prompt", "message": message}
         if behavior:
             command["streamingBehavior"] = behavior
@@ -864,9 +872,11 @@ class Lane:
         return data
 
     def steer(self, message: str, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
+        self.touch()
         return self.command({"type": "steer", "message": message}, timeout)
 
     def follow_up(self, message: str, timeout: float = config.QUERY_TIMEOUT_S) -> dict:
+        self.touch()
         # Same reservation as prompt. Until agent_start arrives the queued run
         # does not exist, and a wait that lands in that gap would read the lane
         # as idle and return the previous answer.
@@ -972,6 +982,10 @@ class Lane:
                 self.run_gen > self.settled_gen or self._pending_runs > 0
             )
 
+    def touch(self) -> None:
+        """Record activity. The idle sweep reads this value."""
+        self.last_active = time.time()
+
     def snapshot(self) -> dict:
         with self._cond:
             if self.dead:
@@ -1000,6 +1014,8 @@ class Lane:
                 "tools": self.spec.tools,
                 "trust": self.spec.trust,
                 "started_at": self.started_at,
+                "last_active_at": int(self.last_active),
+                "idle_s": max(0, int(time.time() - self.last_active)),
                 "tool_calls": self.tool_calls,
                 "last_tool": self.last_tool,
                 "last_error": self.last_error,

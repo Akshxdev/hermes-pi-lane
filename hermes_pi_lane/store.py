@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import threading
 import time
 from pathlib import Path
@@ -77,6 +78,81 @@ def _same_process(pid: int, entry: dict) -> bool:
     return current is not None and current == recorded
 
 
+_BOOT_ID: str | None = None
+_BOOT_ID_READ = False
+
+
+def _boot_id() -> str | None:
+    """The kernel boot id, so a pid from an earlier boot is never trusted."""
+    global _BOOT_ID, _BOOT_ID_READ
+    if not _BOOT_ID_READ:
+        _BOOT_ID_READ = True
+        try:
+            _BOOT_ID = (
+                Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+            )
+        except OSError:
+            _BOOT_ID = None
+    return _BOOT_ID
+
+
+def _is_zombie(pid: int) -> bool:
+    """A zombie is already dead. A signal cannot correct it."""
+    if os.name == "nt":
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    tail = raw.rpartition(")")[2].split()
+    return bool(tail) and tail[0] == "Z"
+
+
+def _entry_state(entry: dict) -> str:
+    """One answer to "is this still the child we started?".
+
+    Identity is the pid plus the process start time plus the boot id. The
+    executable name is deliberately not part of it: a lane can be started from
+    a wrapper, and the name is only a check before a signal, never proof that
+    the record is dead. See ``_killable``.
+
+    live      the recorded process is alive and is the same process
+    zombie    the process is dead but its parent has not reaped it
+    recycled  the pid now belongs to another process
+    boot      the record comes from an earlier boot
+    dead      no process at that pid
+    """
+    recorded_boot = entry.get("boot")
+    current_boot = _boot_id()
+    if recorded_boot and current_boot and recorded_boot != current_boot:
+        return "boot"
+    pid = entry.get("pid")
+    if not isinstance(pid, int) or not pid_is_alive(pid):
+        return "dead"
+    if _is_zombie(pid):
+        return "zombie"
+    if not _same_process(pid, entry):
+        return "recycled"
+    return "live"
+
+
+def _killable(entry: dict) -> bool:
+    """True only when a signal cannot hit a stranger.
+
+    The record must still name the same live child, the command line must
+    show a pi binary, and the process must not share this process group.
+    """
+    if _entry_state(entry) != "live":
+        return False
+    pid = entry.get("pid")
+    if not isinstance(pid, int) or not _looks_like_pi(pid):
+        return False
+    try:
+        return os.getpgid(pid) != os.getpgrp()
+    except (AttributeError, OSError):
+        return False
+
+
 def _owner_allows(
     lane: tuple[str, str], caller: tuple[str, str] | None
 ) -> bool:
@@ -105,7 +181,11 @@ def _owner_allows(
 
 
 class LaneStore:
-    def __init__(self, data_dir: str | os.PathLike):
+    def __init__(
+        self,
+        data_dir: str | os.PathLike,
+        idle_timeout_s: float | None = None,
+    ):
         self.data_dir = Path(data_dir)
         self.log_dir = self.data_dir / "logs"
         self.ledger_path = self.data_dir / "lanes.json"
@@ -113,7 +193,17 @@ class LaneStore:
         self._lanes: dict[str, Lane] = {}
         self._sessions: dict[str, str] = {}
         self._orphans: dict[str, dict] = {}
+        self.idle_timeout_s = (
+            config.IDLE_LANE_TIMEOUT_S
+            if idle_timeout_s is None
+            else max(0.0, float(idle_timeout_s))
+        )
+        self.last_swept: list[dict] = []
         self._load()
+        # A store that has just loaded has no lanes of its own, so every live
+        # record belongs to an earlier process. End the ones whose owner is
+        # gone; leave the ones another live Hermes still serves.
+        self._reap_crashed_orphans()
 
     # ------------------------------------------------------------------ ledger
 
@@ -216,6 +306,12 @@ class LaneStore:
             "session_id": snap["session_id"],
             "started_at": snap["started_at"],
             "log_path": snap["log_path"],
+            # The process that owns this lane, so a later run can tell a crash
+            # leftover from a lane that another live Hermes is serving.
+            "owner_pid": os.getpid(),
+            "owner_start": _pid_start_time(os.getpid()),
+            "boot": _boot_id(),
+            "last_active_at": int(getattr(lane, "last_active", time.time())),
         }
 
     def orphans(self, owner: tuple[str, str] | None = None) -> list:
@@ -224,7 +320,7 @@ class LaneStore:
             alive = {
                 lane_id: entry
                 for lane_id, entry in self._orphans.items()
-                if isinstance(entry.get("pid"), int) and pid_is_alive(entry["pid"])
+                if _entry_state(entry) == "live"
             }
             self._orphans = alive
             return [
@@ -257,6 +353,7 @@ class LaneStore:
 
     def shared_snapshots(self, owner: tuple[str, str] | None) -> list:
         """Every lane, reduced where the caller is not the owner."""
+        self._sweep_idle()
         with self._lock:
             self._release_dead_sessions()
             out = []
@@ -278,10 +375,7 @@ class LaneStore:
     @staticmethod
     def _orphan_is_live_pi(entry: dict) -> bool:
         """True only when the recorded pid is still the pi child we started."""
-        pid = entry.get("pid")
-        if not isinstance(pid, int) or not pid_is_alive(pid):
-            return False
-        return _same_process(pid, entry) and _looks_like_pi(pid)
+        return _entry_state(entry) == "live"
 
     def _release_dead_sessions(self) -> None:
         """Free a session key whose holder has died.
@@ -294,11 +388,122 @@ class LaneStore:
             if lane is None or lane.dead:
                 self._sessions.pop(key, None)
 
+    # --------------------------------------------------------- lifetime policy
+
+    @staticmethod
+    def _owner_process_alive(entry: dict) -> bool:
+        """True when the Hermes process that wrote this record still runs."""
+        pid = entry.get("owner_pid")
+        if not isinstance(pid, int) or not pid_is_alive(pid):
+            return False
+        recorded = entry.get("owner_start")
+        if isinstance(recorded, int):
+            current = _pid_start_time(pid)
+            if current is not None and current != recorded:
+                return False
+        return True
+
+    def _reap_crashed_orphans(self) -> list[str]:
+        """End the lanes of a Hermes process that is gone.
+
+        A fresh store has no lanes in memory, so a live record belongs to an
+        earlier process. If that process still runs, it owns the lane and this
+        store must not touch it. If it is gone, the lane is a crash leftover:
+        it holds memory and a session file, and no pipe can drive it again.
+        """
+        reaped: list[str] = []
+        changed = False
+        with self._lock:
+            for lane_id, entry in list(self._orphans.items()):
+                state = _entry_state(entry)
+                if state != "live":
+                    # Dead, recycled, not pi, a zombie, or an earlier boot:
+                    # there is nothing safe to signal. Forget the record.
+                    self._orphans.pop(lane_id, None)
+                    changed = True
+                    continue
+                if self._owner_process_alive(entry):
+                    # Another live Hermes serves this profile and owns it.
+                    continue
+                pid = entry["pid"]
+                if not _looks_like_pi(pid):
+                    # Cannot prove this is pi, so never signal it. Clear the
+                    # record so it stops holding the session.
+                    self._orphans.pop(lane_id, None)
+                    changed = True
+                    continue
+                try:
+                    same_group = os.getpgid(pid) == os.getpgrp()
+                except (AttributeError, OSError):
+                    same_group = False
+                if same_group:
+                    # Signalling the group would signal this process too.
+                    continue
+                _kill_tree(pid, signal.SIGTERM)
+                reaped.append(lane_id)
+            if reaped:
+                # One wait for all of them, not one wait for each.
+                time.sleep(config.ORPHAN_REAP_GRACE_S)
+                for lane_id in reaped:
+                    entry = self._orphans.get(lane_id) or {}
+                    pid = entry.get("pid")
+                    if (
+                        isinstance(pid, int)
+                        and pid_is_alive(pid)
+                        and not _is_zombie(pid)
+                    ):
+                        _kill_tree(pid, signal.SIGKILL)
+                    self._orphans.pop(lane_id, None)
+                changed = True
+            if changed:
+                self._persist()
+        return reaped
+
+    def _sweep_idle(self) -> list[dict]:
+        """Stop lanes that nobody has used for the idle timeout.
+
+        Called from start and status. A lazy sweep needs no background thread
+        and cannot race an unload. A running lane is never swept: its activity
+        is its own proof of life.
+        """
+        timeout = self.idle_timeout_s
+        if not timeout or timeout <= 0:
+            return []
+        now = time.time()
+        with self._lock:
+            victims = [
+                lane_id
+                for lane_id, lane in self._lanes.items()
+                if not lane.dead
+                and not lane.is_running()
+                and now - float(getattr(lane, "last_active", now)) >= timeout
+            ]
+        swept: list[dict] = []
+        for lane_id in victims:
+            try:
+                result = self.stop(lane_id, grace=config.STOP_GRACE_S)
+            except Exception as exc:  # a failed sweep must not break the call
+                swept.append(
+                    {
+                        "lane_id": lane_id,
+                        "reason": "idle",
+                        "stopped": False,
+                        "error": str(exc),
+                    }
+                )
+                continue
+            swept.append({"lane_id": lane_id, "reason": "idle", **result})
+        self.last_swept = swept
+        return swept
+
     # ------------------------------------------------------------------- lanes
 
     def start(self, spec: LaneSpec, start_timeout: float = config.QUERY_TIMEOUT_S) -> Lane:
         key = self.session_key(spec.cwd, spec.session_id)
         spec_identity = (spec.owner, spec.owner_session)
+        # Free an idle lane before the cap is checked, so an abandoned lane
+        # cannot refuse a new one for the rest of the uptime.
+        self._sweep_idle()
         with self._lock:
             self._release_dead_sessions()
             # The cap is on long-lived lanes. A synchronous delegation must not
@@ -326,9 +531,7 @@ class LaneStore:
             # Orphans are live pi children too: a crash must not let the next
             # process admit a fresh set while the old ones still run.
             orphan_live = sum(
-                1
-                for entry in self._orphans.values()
-                if isinstance(entry.get("pid"), int) and pid_is_alive(entry["pid"])
+                1 for entry in self._orphans.values() if _entry_state(entry) == "live"
             )
             total_live = (
                 sum(1 for lane in self._lanes.values() if not lane.dead) + orphan_live
@@ -473,58 +676,72 @@ class LaneStore:
                         lane=lane_id,
                     )
                 pid = entry.get("pid")
-                killed = False
-                if isinstance(pid, int) and pid_is_alive(pid):
-                    if not _same_process(pid, entry):
-                        # The number was reused. The lane we recorded is gone,
-                        # and a signal here would hit a stranger.
-                        self._orphans.pop(lane_id, None)
-                        self._persist()
-                        return {
-                            "stopped": True,
-                            "orphan": True,
-                            "killed": False,
-                            "pid": pid,
-                            "note": "The recorded pid now belongs to another process. "
+                if not isinstance(pid, int):
+                    self._orphans.pop(lane_id, None)
+                    self._persist()
+                    return {
+                        "stopped": True,
+                        "orphan": True,
+                        "killed": False,
+                        "pid": None,
+                        "note": "The record had no process id. The orphan was cleared.",
+                    }
+                state = _entry_state(entry)
+                if state != "live":
+                    # Nothing safe to signal: the pid is gone, belongs to
+                    # another process, is not pi, is a zombie, or the record
+                    # comes from an earlier boot. Clear it so it stops holding
+                    # the session.
+                    self._orphans.pop(lane_id, None)
+                    self._persist()
+                    notes = {
+                        "recycled": "The recorded pid now belongs to another process. "
                                     "The orphan was cleared and nothing was signalled.",
-                        }
-                    if not _looks_like_pi(pid):
-                        # Cannot prove this is pi. On Windows that is always
-                        # true. Clear the entry so it stops holding the
-                        # session, but never signal a process we cannot name.
-                        self._orphans.pop(lane_id, None)
-                        self._persist()
-                        return {
-                            "stopped": False,
-                            "orphan": True,
-                            "killed": False,
-                            "pid": pid,
-                            "note": "That pid is not provably a pi process. Left alone, "
-                                    "and the orphan was cleared so it no longer holds "
-                                    "the session.",
-                        }
-                    try:
-                        same_group = os.getpgid(pid) == os.getpgrp()
-                    except (AttributeError, OSError):
-                        same_group = False
-                    if same_group:
-                        self._orphans.pop(lane_id, None)
-                        self._persist()
-                        return {
-                            "stopped": False,
-                            "orphan": True,
-                            "killed": False,
-                            "pid": pid,
-                            "note": "That pid shares this process group. Refused to "
-                                    "signal it, and the orphan was cleared.",
-                        }
+                        "zombie": "That process is already dead. The orphan was cleared.",
+                        "boot": "The record comes from an earlier boot, so its pid means "
+                                "nothing now. The orphan was cleared and nothing was signalled.",
+                        "dead": "That process is already gone. The orphan was cleared.",
+                    }
+                    return {
+                        "stopped": state in ("dead", "zombie", "boot"),
+                        "orphan": True,
+                        "killed": False,
+                        "pid": pid,
+                        "note": notes.get(state, "The orphan was cleared."),
+                    }
+                if not _looks_like_pi(pid):
+                    # Cannot prove this is pi. On Windows that is always true.
+                    # Clear the entry so it stops holding the session, but never
+                    # signal a process we cannot name.
                     self._orphans.pop(lane_id, None)
-                    _kill_tree(pid, 9)
-                    killed = True
-                else:
+                    self._persist()
+                    return {
+                        "stopped": False,
+                        "orphan": True,
+                        "killed": False,
+                        "pid": pid,
+                        "note": "That pid is not provably a pi process. Left alone, "
+                                "and the orphan was cleared so it no longer holds the session.",
+                    }
+                try:
+                    same_group = os.getpgid(pid) == os.getpgrp()
+                except (AttributeError, OSError):
+                    same_group = False
+                if same_group:
                     self._orphans.pop(lane_id, None)
+                    self._persist()
+                    return {
+                        "stopped": False,
+                        "orphan": True,
+                        "killed": False,
+                        "pid": pid,
+                        "note": "That pid shares this process group. Refused to "
+                                "signal it, and the orphan was cleared.",
+                    }
+                self._orphans.pop(lane_id, None)
+                _kill_tree(pid, signal.SIGKILL)
                 self._persist()
-                return {"stopped": True, "orphan": True, "killed": killed, "pid": pid}
+                return {"stopped": True, "orphan": True, "killed": True, "pid": pid}
         lane = self.get(lane_id, owner)
         result = lane.stop(grace)
         with self._lock:
@@ -556,6 +773,7 @@ class LaneStore:
         return results
 
     def snapshots(self, owner: tuple[str, str] | None = None) -> list:
+        self._sweep_idle()
         with self._lock:
             # A dead lane must not keep a session key while status is read.
             self._release_dead_sessions()

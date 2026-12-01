@@ -91,8 +91,8 @@ Make sure that these items are ready before you start:
 - Python 3.10 or later. The plugin needs no third-party Python package.
 
 Windows has code paths for process groups, but no automated test covers it
-yet. Linux is tested. macOS shares the POSIX code path but has no automated
-test.
+yet. The manifest lists Linux and macOS only. Linux is tested. macOS shares the
+POSIX code path but has no automated test.
 
 Make sure that the provider answers:
 
@@ -119,6 +119,11 @@ For one task, the plugin closes the child when the work is done. For a long job,
 it keeps the child open. That open child is the live lane, and it is what lets
 you correct a run in flight.
 
+A lane does not live forever. It stops after 60 minutes with no activity, and
+the operator can change that with the `idle_timeout_min` setting. A lane left by
+a Hermes crash is ended when the next Hermes process loads the plugin. A lane
+that another live Hermes process owns is left alone.
+
 Read [`docs/design.md`](docs/design.md) if you want the details.
 
 ## Safety
@@ -128,6 +133,8 @@ Read [`docs/design.md`](docs/design.md) if you want the details.
 
 - **The working directory defaults to your session's directory.** Two chats
   never share one. Pass `cwd` to choose a different directory.
+- **A lane releases its process and its session.** The idle sweep stops it
+  after 60 minutes by default. A crash leftover is ended at the next start.
 - **Trust is off by default.** pi ignores project-local files until the operator
   enables it for the whole profile with the plugin setting `trust`.
 - **The tool list is short by default.** For review work, ask for a read-only
