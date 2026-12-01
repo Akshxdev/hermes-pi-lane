@@ -202,6 +202,11 @@ class LaneSpec:
     trust: bool = False
     pi_path: str | None = None
     purpose: str = "lane"
+    # The session that started the lane: the conversation id, plus the host's
+    # session id as a second handle. Some hosts rotate one of them (and a
+    # per-response run id changes every turn), so a lane answers to either.
+    owner: str = ""
+    owner_session: str = ""
     extra_args: tuple[str, ...] = field(default_factory=tuple)
 
     def argv(self, pi_path: str) -> list[str]:
@@ -301,6 +306,10 @@ class Lane:
         self._pending_commands: dict[str, str] = {}
         self._results: dict[str, dict] = {}
         self._pending_lock = threading.Lock()
+        # One driver at a time. A parent and its delegated children share one
+        # identity, so two concurrent sends could both pass the "is running"
+        # check and rebase the counters twice.
+        self.run_lock = threading.Lock()
         self._counter = 0
         self._pending_runs = 0
 

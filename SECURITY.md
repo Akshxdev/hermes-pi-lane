@@ -25,10 +25,14 @@ You will get an answer within seven days.
 ## Trust boundaries this plugin tries to hold
 
 - **The agent is not trusted with operator settings.** `pi_path` and `trust` are
-  environment settings (`HERMES_PI_LANE_PI`, `HERMES_PI_LANE_TRUST`), not tool
-  arguments. A tool call that sets `trust` is refused, and so is a `pi_path`
-  that differs from the operator's binary. The reason is that the agent's
-  context can contain text from the repository under review.
+  plugin settings, not tool arguments. A tool call that sets `trust` is refused,
+  and so is a `pi_path` that differs from the operator's binary. The reason is
+  that the agent's context can contain text from the repository under review.
+- **A lane belongs to the session that started it.** Every lane records its
+  owner. `status` lists only your lanes, and any action on another session's
+  lane answers `lane_not_found`, exactly like a missing id. The operator can set
+  `share_lanes` to let other sessions read a lane's status and log. Driving a
+  lane always needs its owner.
 - **The log is private and redacted.** It is created `0600` with `O_NOFOLLOW`,
   and common credential shapes are replaced before a record reaches disk. It
   still holds the full run, so treat it as sensitive.

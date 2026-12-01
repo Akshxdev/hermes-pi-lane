@@ -75,3 +75,7 @@ class SessionLocked(PiLaneError):
 
 class BadArgument(PiLaneError):
     code = "bad_argument"
+
+
+class DataDirUnavailable(PiLaneError):
+    code = "data_dir_unavailable"

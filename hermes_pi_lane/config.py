@@ -34,8 +34,11 @@ STDERR_LINE_CHARS = 400
 MAX_BUFFERED_TEXT_CHARS = 400_000
 MAX_LOG_BYTES = 64 * 1024 * 1024
 
-# Live lane limit.
+# Live lane limit, per owning session and across the whole profile. One chat
+# must not be able to take every slot, and no number of chats can fork the
+# machine to a halt.
 MAX_LANES = 4
+MAX_LANES_TOTAL = 16
 
 # The pi version this build was tested against. A different version gets a
 # warning, never a refusal: the probe reports what it found.

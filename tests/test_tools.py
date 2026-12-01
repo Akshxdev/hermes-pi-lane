@@ -9,12 +9,21 @@ import pytest
 
 
 class FakeCtx:
-    def __init__(self, data_dir, cwd=None):
+    def __init__(self, data_dir, cwd=None, config=None, profile="builder-local"):
         self.data_dir = str(data_dir)
         self._cwd = str(cwd) if cwd else None
+        self.config = dict(config or {})
+        self.profile = profile
         self.tools = {}
         self.unload = []
         self.skill = None
+
+    def get_config(self, key, default=None):
+        return self.config.get(key, default)
+
+    @property
+    def profile_name(self):
+        return self.profile
 
     def register_tool(self, **kwargs):
         self.tools[kwargs["name"]] = kwargs
@@ -41,17 +50,109 @@ def ctx(tools_module, tmp_path):
         callback()
 
 
-def test_data_dir_sits_outside_the_install_tree(tools_module, monkeypatch, tmp_path):
-    monkeypatch.delenv("HERMES_HOME", raising=False)
-    monkeypatch.setenv("HERMES_REAL_HOME", str(tmp_path))
-    path = tools_module._data_dir(object())
-    assert path == str(tmp_path / ".hermes" / "plugin-data" / "hermes-pi-lane")
+def test_a_host_without_a_data_dir_is_a_named_fault(tools_module):
+    """No guessing at HERMES_HOME: a wrong directory is worse than a refusal."""
+
+    class Bare:
+        pass
+
+    with pytest.raises(Exception) as caught:
+        tools_module._data_dir(Bare())
+    assert getattr(caught.value, "code", "") == "data_dir_unavailable"
 
 
-def test_data_dir_follows_the_profile(tools_module, monkeypatch, tmp_path):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profile-home"))
-    path = tools_module._data_dir(object())
-    assert path == str(tmp_path / "profile-home" / "plugin-data" / "hermes-pi-lane")
+def test_an_omitted_cwd_follows_the_calling_session(ctx, fake_pi, tmp_path):
+    """The directory is resolved per call, not once when the plugin loaded."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    handler = ctx.tools["pi_lane"]["handler"]
+    ctx._cwd = str(first)
+    a = json.loads(
+        handler({"action": "start", "tools": "read"}, conversation_id="chat-a")
+    )
+    ctx._cwd = str(second)
+    b = json.loads(
+        handler({"action": "start", "tools": "read"}, conversation_id="chat-b")
+    )
+    try:
+        assert a["lane"]["cwd"] == str(first)
+        assert b["lane"]["cwd"] == str(second), "the second session reused the first directory"
+    finally:
+        handler({"action": "stop", "lane_id": a["lane_id"]}, conversation_id="chat-a")
+        handler({"action": "stop", "lane_id": b["lane_id"]}, conversation_id="chat-b")
+
+
+def test_two_sessions_see_only_their_own_lanes(ctx, fake_pi, tmp_path):
+    handler = ctx.tools["pi_lane"]["handler"]
+    a = json.loads(
+        handler(
+            {"action": "start", "cwd": str(tmp_path), "tools": "read"},
+            conversation_id="chat-a",
+        )
+    )
+    b = json.loads(
+        handler(
+            {"action": "start", "cwd": str(tmp_path), "tools": "read"},
+            conversation_id="chat-b",
+        )
+    )
+    try:
+        seen = json.loads(handler({"action": "status"}, conversation_id="chat-a"))
+        assert [lane["lane_id"] for lane in seen["lanes"]] == [a["lane_id"]]
+        assert seen["orphans"] == []
+    finally:
+        handler({"action": "stop", "lane_id": a["lane_id"]}, conversation_id="chat-a")
+        handler({"action": "stop", "lane_id": b["lane_id"]}, conversation_id="chat-b")
+
+
+def test_a_session_cannot_drive_another_sessions_lane(ctx, fake_pi, tmp_path):
+    handler = ctx.tools["pi_lane"]["handler"]
+    mine = json.loads(
+        handler(
+            {"action": "start", "cwd": str(tmp_path), "tools": "read"},
+            conversation_id="chat-a",
+        )
+    )
+    try:
+        for call in (
+            {"action": "send", "lane_id": mine["lane_id"], "message": "hi"},
+            {"action": "wait", "lane_id": mine["lane_id"], "timeout_s": 1},
+            {"action": "logs", "lane_id": mine["lane_id"]},
+            {"action": "status", "lane_id": mine["lane_id"]},
+            {"action": "stop", "lane_id": mine["lane_id"]},
+        ):
+            out = json.loads(handler(call, conversation_id="chat-b"))
+            assert out["code"] == "lane_not_found", (call["action"], out)
+    finally:
+        handler({"action": "stop", "lane_id": mine["lane_id"]}, conversation_id="chat-a")
+
+
+def test_pi_path_comes_from_plugin_settings(tools_module, tmp_path):
+    binary = tmp_path / "pi"
+    binary.write_text("#!/bin/sh\necho 1.7.0\n", encoding="utf-8")
+    binary.chmod(0o755)
+    ctx = FakeCtx(tmp_path / "data", config={"pi_path": str(binary)})
+    assert tools_module._operator_pi_path(ctx) == str(binary)
+
+
+def test_settings_win_over_the_legacy_env_var(tools_module, tmp_path, monkeypatch):
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    for path in (old, new):
+        path.write_text("#!/bin/sh\necho 1.7.0\n", encoding="utf-8")
+        path.chmod(0o755)
+    monkeypatch.setenv("HERMES_PI_LANE_PI", str(old))
+    ctx = FakeCtx(tmp_path / "data", config={"pi_path": str(new)})
+    assert tools_module._operator_pi_path(ctx) == str(new)
+
+
+def test_trust_comes_from_plugin_settings(tools_module, tmp_path):
+    on = FakeCtx(tmp_path / "a", config={"trust": True})
+    off = FakeCtx(tmp_path / "b", config={"trust": "false"})
+    assert tools_module._trust_arg({}, on) is True
+    assert tools_module._trust_arg({}, off) is False, "the string 'false' must not enable trust"
 
 
 def test_the_schemas_keep_operator_settings_out(ctx):
@@ -462,7 +563,7 @@ def test_a_stop_that_leaves_the_child_alive_is_not_reported_ok(tools_module):
     """The call returned, but the process it had to end is still running."""
 
     class Store:
-        def stop(self, lane_id):
+        def stop(self, lane_id, grace=None, owner=None):
             return {
                 "stopped": False,
                 "orphan": True,

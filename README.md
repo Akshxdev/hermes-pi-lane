@@ -86,7 +86,7 @@ The doctor command reports two tools. A new session picks up both tools and the
 Make sure that these items are ready before you start:
 
 - Hermes 0.22.0 or later.
-- `pi` on `PATH`, or `HERMES_PI_LANE_PI` set to its absolute path.
+- `pi` on `PATH`, or the plugin setting `pi_path` set to its absolute path.
 - A pi provider with valid credentials.
 - Python 3.10 or later. The plugin needs no third-party Python package.
 
@@ -126,8 +126,10 @@ Read [`docs/design.md`](docs/design.md) if you want the details.
 > **CAUTION:** pi has no sandbox. Every pi tool call and every `bash` command
 > runs with the permissions of the user who started Hermes.
 
+- **The working directory defaults to your session's directory.** Two chats
+  never share one. Pass `cwd` to choose a different directory.
 - **Trust is off by default.** pi ignores project-local files until the operator
-  enables it for the whole host with `HERMES_PI_LANE_TRUST=1`.
+  enables it for the whole profile with the plugin setting `trust`.
 - **The tool list is short by default.** For review work, ask for a read-only
   list.
 - **An approval dialog is cancelled and logged.** RPC mode has no place to ask

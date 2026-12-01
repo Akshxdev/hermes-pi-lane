@@ -28,16 +28,26 @@ One task, one answer. The call blocks until pi settles or the budget expires.
 ### Operator settings
 
 Two settings belong to the person who installs the plugin, not to the model.
-Set them in the environment that runs Hermes.
+They are plugin settings, so they are per profile. Set them from the Desktop
+Plugins tab, or with `hermes config set`.
 
-| Variable | Effect |
+| Setting | Effect |
 | :--- | :--- |
-| `HERMES_PI_LANE_PI` | Absolute path to the pi binary. Use it when pi is not on `PATH`. |
-| `HERMES_PI_LANE_TRUST` | `1` passes `--approve` and lets pi load project-local config and extensions. Default is `--no-approve`. |
+| `pi_path` | Absolute path to the pi binary. Leave it empty when pi is on `PATH`. |
+| `trust` | `true` passes `--approve` and lets pi load project-local config and extensions. Default is `false`. |
+| `share_lanes` | `true` lets another session read the status and the log of a lane. Driving a lane always needs its owner. Default is `false`. |
+
+The old `HERMES_PI_LANE_PI` and `HERMES_PI_LANE_TRUST` environment variables
+still work and log a deprecation warning. They are process-wide, so they cannot
+differ per profile.
 
 A tool call that sets `trust` is refused, and so is a `pi_path` that differs
-from the operator's binary. Neither can choose something the environment did
-not already choose.
+from the operator's binary. Neither can choose something the operator did not
+already choose.
+
+Every lane records the session that started it. `status` lists only your lanes.
+Any action on another session's lane answers `lane_not_found`, exactly like a
+missing id, so it cannot be used to enumerate.
 
 ### Result
 
@@ -95,7 +105,7 @@ run; the others are lane-lifetime totals.
 | `model`, `provider`, `thinking` | string | `start` | Model selection. |
 | `tools` | string | `start` | Tool allowlist. |
 | `trust` | — | `start` | Removed. Project trust is an operator setting. |
-| `pi_path` | — | `start` | Not a tool argument. Set `HERMES_PI_LANE_PI`; a supplied `pi_path` is accepted only when it matches that binary. |
+| `pi_path` | — | `start` | Not a tool argument. Set the plugin setting `pi_path`; a supplied `pi_path` is accepted only when it matches that binary. |
 
 ### Sending rules
 
@@ -110,7 +120,7 @@ run; the others are lane-lifetime totals.
 
 | Limit | Value | Reason |
 | :--- | :--- | :--- |
-| Live lanes | 4 | Caps long-lived lanes. A delegation does not count against this cap. |
+| Live lanes | 4 per session, 16 per profile | Caps long-lived lanes. A delegation does not count against the per-session cap. |
 | Writers per session | 1 | Two pi processes on one session file corrupt it. |
 | Delegate budget | 240 s default, 360 s maximum | Stays below the Hermes tool deadline of 420 s. |
 | Returned text | 20,000 characters | The full stream stays in the log. |
