@@ -77,19 +77,31 @@ def _same_process(pid: int, entry: dict) -> bool:
     return current is not None and current == recorded
 
 
-def _owner_allows(lane_owner: str, caller: str | None) -> bool:
+def _owner_allows(
+    lane: tuple[str, str], caller: tuple[str, str] | None
+) -> bool:
     """True when the caller may touch this lane.
 
     ``caller=None`` means no ownership check (an internal call or the
-    operator's share setting). A lane with no owner is a legacy entry from a
-    build before ownership existed; it stays reachable so an upgrade cannot
-    strand a running child.
+    operator's share setting). A lane that records no owner at all is a legacy
+    entry from a build before ownership existed: it stays reachable only to an
+    internal call, because nobody can prove it is theirs.
+
+    Two handles are accepted because hosts rotate one of them: a per-response
+    run id changes every turn, and a context compression rotates the session
+    id. The same conversation answers to both.
     """
-    if caller is None:
+    if caller is None or caller == ("", ""):
+        # No identity supplied at all means an internal call (the module API),
+        # not a host caller. Tool handlers always pass at least "anonymous".
         return True
-    if not lane_owner:
+    lane_owner, lane_session = lane
+    call_owner, call_session = caller
+    if not lane_owner and not lane_session:
+        return False
+    if lane_owner and lane_owner == call_owner:
         return True
-    return lane_owner == caller
+    return bool(lane_session and lane_session == call_session)
 
 
 class LaneStore:
@@ -199,13 +211,14 @@ class LaneStore:
             # Read from the spec, not the snapshot: the snapshot is the public
             # view, and ownership is internal.
             "owner": lane.spec.owner,
+            "owner_session": lane.spec.owner_session,
             "cwd": snap["cwd"],
             "session_id": snap["session_id"],
             "started_at": snap["started_at"],
             "log_path": snap["log_path"],
         }
 
-    def orphans(self, owner: str | None = None) -> list:
+    def orphans(self, owner: tuple[str, str] | None = None) -> list:
         with self._lock:
             # Re-check each pid. An orphan can exit between two status calls.
             alive = {
@@ -217,8 +230,47 @@ class LaneStore:
             return [
                 dict(entry)
                 for entry in alive.values()
-                if _owner_allows(str(entry.get("owner") or ""), owner)
+                if _owner_allows(
+                    (
+                        str(entry.get("owner") or ""),
+                        str(entry.get("owner_session") or ""),
+                    ),
+                    owner,
+                )
             ]
+
+    @staticmethod
+    def is_owned(lane: Lane, owner: tuple[str, str] | None) -> bool:
+        return _owner_allows((lane.spec.owner, lane.spec.owner_session), owner)
+
+    @staticmethod
+    def reduce_snapshot(snap: dict) -> dict:
+        """What another session may see about a lane it does not own.
+
+        No cwd, no session id, no log path, no pid: a session id is a resume
+        token, so sharing it would hand over the work, not just the status.
+        """
+        return {
+            key: snap.get(key)
+            for key in ("lane_id", "state", "purpose", "started_at")
+        }
+
+    def shared_snapshots(self, owner: tuple[str, str] | None) -> list:
+        """Every lane, reduced where the caller is not the owner."""
+        with self._lock:
+            self._release_dead_sessions()
+            out = []
+            for lane in self._lanes.values():
+                snap = lane.snapshot()
+                if not _owner_allows(
+                    (lane.spec.owner, lane.spec.owner_session), owner
+                ):
+                    snap = self.reduce_snapshot(snap)
+                    snap["owned"] = False
+                else:
+                    snap["owned"] = True
+                out.append(snap)
+            return out
 
     def _orphan_session_key(self, entry: dict) -> str | None:
         return self.session_key(entry.get("cwd") or "", entry.get("session_id"))
@@ -246,6 +298,7 @@ class LaneStore:
 
     def start(self, spec: LaneSpec, start_timeout: float = config.QUERY_TIMEOUT_S) -> Lane:
         key = self.session_key(spec.cwd, spec.session_id)
+        spec_identity = (spec.owner, spec.owner_session)
         with self._lock:
             self._release_dead_sessions()
             # The cap is on long-lived lanes. A synchronous delegation must not
@@ -257,19 +310,26 @@ class LaneStore:
             ]
             # Two caps: one session must not take every slot, and no number of
             # sessions may fork the machine to a halt.
-            mine = [lane for lane in live if lane.spec.owner == spec.owner]
+            mine = [
+                lane
+                for lane in live
+                if (lane.spec.owner, lane.spec.owner_session)
+                == (spec.owner, spec.owner_session)
+            ]
             if spec.purpose == "lane" and len(mine) >= config.MAX_LANES:
                 raise LaneLimitReached(
-                    f"This session already has {len(mine)} live lanes. "
-                    f"The limit is {config.MAX_LANES}.",
-                    fix="Stop one with pi_lane action=stop, or reuse an open lane.",
+                    f"This conversation already holds {len(mine)} live lanes, "
+                    f"the per-conversation cap of {config.MAX_LANES}.",
+                    fix="Call pi_lane action=status, then stop one with action=stop, "
+                        "or send to a lane you already have.",
                 )
             total_live = sum(1 for lane in self._lanes.values() if not lane.dead)
             if total_live >= config.MAX_LANES_TOTAL:
                 raise LaneLimitReached(
-                    f"The profile already has {total_live} live lanes. "
-                    f"The limit is {config.MAX_LANES_TOTAL}.",
-                    fix="Stop a lane you own, or wait for another session to stop one.",
+                    f"The profile is at its cap of {config.MAX_LANES_TOTAL} live lanes; "
+                    "lanes held by other chats count against it.",
+                    fix="Free one you own: pi_lane action=status, then action=stop, "
+                        "then retry. You cannot see or free another chat's lane.",
                 )
             if key and key in self._sessions:
                 holder_id = self._sessions[key]
@@ -280,7 +340,9 @@ class LaneStore:
                     # Name the holder only when the caller already owns it.
                     # Otherwise the refusal would tell one session the id of
                     # another session's lane.
-                    if _owner_allows(holder.spec.owner, spec.owner):
+                    if _owner_allows(
+                        (holder.spec.owner, holder.spec.owner_session), spec_identity
+                    ):
                         raise SessionLocked(
                             f"The session {spec.session_id!r} is already open in lane {holder_id!r}.",
                             fix="Two pi processes must not write one session file. Reuse that lane, "
@@ -343,17 +405,21 @@ class LaneStore:
         self._persist()
         return lane
 
-    def get(self, lane_id: str, owner: str | None = None) -> Lane:
+    def get(self, lane_id: str, owner: tuple[str, str] | None = None) -> Lane:
         with self._lock:
             lane = self._lanes.get(lane_id)
-            if lane is not None and not _owner_allows(lane.spec.owner, owner):
+            if lane is not None and not _owner_allows(
+                (lane.spec.owner, lane.spec.owner_session), owner
+            ):
                 # Another session's lane is indistinguishable from one that
                 # does not exist, so the refusal cannot be used to enumerate.
                 lane = None
         if lane is None:
             raise LaneNotFound(
-                f"There is no lane with id {lane_id!r} in this session.",
-                fix="Call pi_lane with action=status to list your lanes.",
+                f"No lane with id {lane_id!r} is open in this conversation; "
+                "a lane id belongs to the conversation that started it.",
+                fix="Call pi_lane action=status to list this conversation's lanes, "
+                    "then start a new lane. Another chat's lane cannot be reached here.",
                 lane=lane_id,
             )
         return lane
@@ -362,19 +428,27 @@ class LaneStore:
         self,
         lane_id: str,
         grace: float = config.STOP_GRACE_S,
-        owner: str | None = None,
+        owner: tuple[str, str] | None = None,
     ) -> dict:
         with self._lock:
             if lane_id not in self._lanes and lane_id in self._orphans:
                 # An orphan is a lane from an older run. The only useful
                 # action is to end its process and forget it.
                 entry = self._orphans.get(lane_id) or {}
-                if not _owner_allows(str(entry.get("owner") or ""), owner):
+                if not _owner_allows(
+                    (
+                        str(entry.get("owner") or ""),
+                        str(entry.get("owner_session") or ""),
+                    ),
+                    owner,
+                ):
                     # Someone else's orphan. Same answer as a missing lane, so
                     # it cannot be used to enumerate.
                     raise LaneNotFound(
-                        f"There is no lane with id {lane_id!r} in this session.",
-                        fix="Call pi_lane with action=status to list your lanes.",
+                        f"No lane with id {lane_id!r} is open in this conversation; "
+                        "a lane id belongs to the conversation that started it.",
+                        fix="Call pi_lane action=status to list this conversation's lanes, "
+                            "then start a new lane. Another chat's lane cannot be reached here.",
                         lane=lane_id,
                     )
                 pid = entry.get("pid")
@@ -460,14 +534,14 @@ class LaneStore:
                 results.append({"lane_id": lane_id, "stopped": False, "error": str(exc)})
         return results
 
-    def snapshots(self, owner: str | None = None) -> list:
+    def snapshots(self, owner: tuple[str, str] | None = None) -> list:
         with self._lock:
             # A dead lane must not keep a session key while status is read.
             self._release_dead_sessions()
             lanes = [
                 lane
                 for lane in self._lanes.values()
-                if _owner_allows(lane.spec.owner, owner)
+                if _owner_allows((lane.spec.owner, lane.spec.owner_session), owner)
             ]
         return [lane.snapshot() for lane in lanes]
 

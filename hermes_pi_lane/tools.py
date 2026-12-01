@@ -125,33 +125,23 @@ def _session_cwd(ctx) -> str | None:
     return str(value) if value else None
 
 
-def _owner_id(ctx, kwargs: dict | None = None) -> str:
-    """The identity that owns a lane: profile plus conversation.
+def _identity(ctx, kwargs: dict | None = None) -> tuple[str, str]:
+    """The calling turn's identity: (conversation, session).
 
-    Tool handlers receive ``conversation_id`` and ``session_id`` from the host.
-    ``conversation_id`` survives context compression; ``session_id`` rotates
-    and would strand a lane mid-conversation. A caller with no identity (cron,
-    a delegated child, an old host) shares one anonymous bucket per profile,
-    so it can never reach a chat's lanes.
+    Both handles are recorded because a host may rotate either one: a
+    per-response run id changes every turn, and a context compression rotates
+    the session id. A lane answers to either, so the same chat keeps its lane.
+
+    Only the documented handler keywords are used. With no identity at all
+    (cron, an old host) the caller joins one anonymous bucket, so it can never
+    reach a chat's lanes.
     """
     kwargs = kwargs or {}
-    key = str(kwargs.get("conversation_id") or "").strip()
-    if not key:
-        key = str(kwargs.get("session_id") or "").strip()
-    if not key:
-        try:
-            from gateway.session_context import get_session_env
-
-            key = str(get_session_env("HERMES_SESSION_KEY", "") or "").strip()
-        except Exception:
-            key = ""
-    if not key:
-        key = "anonymous"
-    try:
-        profile = str(getattr(ctx, "profile_name", "") or "")
-    except Exception:
-        profile = ""
-    return f"{profile}:{key}"
+    conversation = str(kwargs.get("conversation_id") or "").strip()
+    session = str(kwargs.get("session_id") or "").strip()
+    if not conversation and not session:
+        conversation = "anonymous"
+    return conversation, session
 
 
 def _data_dir(ctx) -> str:
@@ -178,8 +168,10 @@ def _data_dir(ctx) -> str:
     # No guessing: writing into a bare HERMES_HOME can land outside the active
     # profile, and a wrong path is worse than a clear refusal.
     raise DataDirUnavailable(
-        "The host supplied no plugin data directory.",
-        fix="Update Hermes, or run `hermes plugins doctor` and correct the host.",
+        "hermes-pi-lane cannot start: the host reported no plugin data directory, "
+        "so lane state and logs have nowhere safe to live.",
+        fix="Run `hermes plugins doctor hermes-pi-lane`. If it repeats, upgrade Hermes: "
+            "this plugin needs a host that reports a plugin data directory.",
     )
 
 
@@ -263,16 +255,16 @@ def _pi_path_arg(args: dict, ctx=None) -> str | None:
         return operator
     if operator is None:
         raise BadArgument(
-            "pi_path is an operator setting, not a tool argument.",
-            fix="Unset pi_path and let the plugin find pi on PATH, or set the "
-                "plugin setting 'pi_path'.",
+            "pi_path was refused: the pi binary comes from this profile's settings, "
+            "not from a tool call.",
+            fix="Drop pi_path and call again. The run uses the binary the settings "
+                "select, or PATH when they select none.",
             argument="pi_path",
         )
     if os.path.realpath(os.path.expanduser(value)) != operator:
         raise BadArgument(
-            "pi_path does not match the operator's pi.",
-            fix="Unset pi_path. It can only name the binary the plugin setting "
-                "'pi_path' already selects.",
+            "pi_path was refused: it must match the binary this profile's settings select.",
+            fix="Drop pi_path and call again. The setting already chose the binary.",
             argument="pi_path",
         )
     return operator
@@ -313,7 +305,7 @@ def _spec_from_args(
     *,
     purpose: str,
     default_cwd: str | None = None,
-    owner: str = "",
+    owner: tuple[str, str] = ("", ""),
     ctx=None,
 ) -> LaneSpec:
     thinking = _text_arg(args, "thinking")
@@ -342,7 +334,8 @@ def _spec_from_args(
         trust=_trust_arg(args, ctx),
         pi_path=_pi_path_arg(args, ctx),
         purpose=purpose,
-        owner=owner,
+        owner=owner[0],
+        owner_session=owner[1],
     )
 
 
@@ -366,7 +359,7 @@ def pi_delegate(
     store: LaneStore | None = None,
     default_cwd: str | None = None,
     ctx=None,
-    owner: str = "",
+    owner: tuple[str, str] = ("", ""),
 ) -> str:
     session_id: str | None = None
     try:
@@ -508,7 +501,7 @@ def pi_lane(
     store: LaneStore | None = None,
     default_cwd: str | None = None,
     ctx=None,
-    owner: str = "",
+    owner: tuple[str, str] = ("", ""),
     share: bool = False,
 ) -> str:
     try:
@@ -591,7 +584,7 @@ def _lane_start(
     args: dict,
     store: LaneStore,
     default_cwd: str | None = None,
-    owner: str = "",
+    owner: tuple[str, str] = ("", ""),
     ctx=None,
 ) -> dict:
     spec = _spec_from_args(
@@ -612,20 +605,32 @@ def _lane_start(
 
 
 def _lane_status(
-    args: dict, store: LaneStore, owner: str = "", share: bool = False
+    args: dict,
+    store: LaneStore,
+    owner: tuple[str, str] = ("", ""),
+    share: bool = False,
 ) -> dict:
     lane_id = _text_arg(args, "lane_id")
-    scope = None if share else owner
     if lane_id:
-        lane = store.get(lane_id, scope)
-        return {"status": "ok", "lane_id": lane_id, "lane": lane.snapshot()}
-    lanes = store.snapshots(scope)
+        # Under sharing another session's lane is readable but reduced: no cwd,
+        # session id, log path or pid. A session id is a resume token, so
+        # handing it over would hand over the work, not just the status.
+        lane = store.get(lane_id, None if share else owner)
+        snap = lane.snapshot()
+        if share and not store.is_owned(lane, owner):
+            snap = store.reduce_snapshot(snap)
+        return {"status": "ok", "lane_id": lane_id, "lane": snap}
+    lanes = store.shared_snapshots(owner) if share else store.snapshots(owner)
     return {
         "status": "ok",
         "live": len([lane for lane in lanes if lane["state"] != "dead"]),
-        "limit": config.MAX_LANES,
+        "limits": {
+            "conversation": config.MAX_LANES,
+            "profile": config.MAX_LANES_TOTAL,
+        },
         "lanes": lanes,
-        "orphans": store.orphans(scope),
+        # Orphans carry a cwd and a session id, so they are never shared.
+        "orphans": store.orphans(owner),
     }
 
 
@@ -660,17 +665,26 @@ def _lane_send(args: dict, lane) -> dict:
             fix="Use mode=prompt to start a run on an idle lane.",
             lane=lane.lane_id,
         )
+    if not lane.run_lock.acquire(blocking=False):
+        raise BadArgument(
+            "Another send is already in flight for this lane.",
+            fix="Wait for the run to settle, then call again.",
+            lane=lane.lane_id,
+        )
     generation: int | None = None
-    if mode == "prompt":
-        generation = lane.begin_run()
-        data = lane.prompt(message)
-    elif mode == "steer":
-        # A steer joins the run in flight. Rebasing the counters here would
-        # report only the part of the run after the steer.
-        data = lane.steer(message)
-    else:
-        generation = lane.begin_run()
-        data = lane.follow_up(message)
+    try:
+        if mode == "prompt":
+            generation = lane.begin_run()
+            data = lane.prompt(message)
+        elif mode == "steer":
+            # A steer joins the run in flight. Rebasing the counters here would
+            # report only the part of the run after the steer.
+            data = lane.steer(message)
+        else:
+            generation = lane.begin_run()
+            data = lane.follow_up(message)
+    finally:
+        lane.run_lock.release()
     handled = isinstance(data, dict) and data.get("disposition") == "handled"
     payload = {
         "status": "ok",
@@ -715,7 +729,8 @@ DELEGATE_SCHEMA = {
         "and blocks until pi settles or the budget expires. The session id is chosen "
         "before the child starts and comes back in the result, in a fault that "
         "follows, and on a timeout, so the work can be resumed. Use pi_lane "
-        "instead when you need a long-lived child, live status, or mid-run steering."
+        "instead when you need a long-lived child, live status, or mid-run steering. "
+        "A lane is one live pi process, not a chat."
     ),
     "parameters": {
         "type": "object",
@@ -868,7 +883,7 @@ def register_tools(ctx) -> None:
             store=store,
             default_cwd=_session_cwd(ctx),
             ctx=ctx,
-            owner=_owner_id(
+            owner=_identity(
                 ctx, {"conversation_id": conversation_id, "session_id": session_id}
             ),
         )
@@ -881,7 +896,7 @@ def register_tools(ctx) -> None:
             store=store,
             default_cwd=_session_cwd(ctx),
             ctx=ctx,
-            owner=_owner_id(
+            owner=_identity(
                 ctx, {"conversation_id": conversation_id, "session_id": session_id}
             ),
             share=share,
