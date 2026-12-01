@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 — 2026-12-01
+
+A lane now has a lifetime. The store stops a lane that sits idle, and it ends
+the lanes of a Hermes process that is gone.
+
+- New `idle_timeout_min` setting (default 60). A lane with no activity for that
+  long is stopped. The sweep runs at `start` and `status`, so it needs no
+  background thread.
+- At load, the store ends every lane whose owning Hermes process no longer
+  runs. A lane kept by another live Hermes process on the same profile is left
+  alone.
+- One liveness predicate for the cap, the orphan list, the startup sweep and
+  `stop`. It uses the pid, the process start time and the kernel boot id, so a
+  reused pid is never signalled.
+- Ledger entries now record `owner_pid`, `owner_start`, `boot` and
+  `last_active_at`.
+- `status` reports `idle_s` for each lane.
+- Version 0.2.0.
+
 ## 0.1.0 — 2026-11-29
 
 First version.

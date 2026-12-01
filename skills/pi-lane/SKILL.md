@@ -1,7 +1,7 @@
 ---
 name: pi-lane
 description: "Delegate coding to pi: one-shot, resumable, live RPC lane."
-version: 0.1.0
+version: 0.2.0
 author: Akshxdev
 license: MIT
 platforms: [linux, macos, windows]

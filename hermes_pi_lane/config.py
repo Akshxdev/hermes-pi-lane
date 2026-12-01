@@ -40,6 +40,17 @@ MAX_LOG_BYTES = 64 * 1024 * 1024
 MAX_LANES = 4
 MAX_LANES_TOTAL = 16
 
+# A lane that sits idle holds memory and its session file. The store stops a
+# lane after this long with no activity, and reaps a crashed lane at startup.
+# The operator can change the value with the idle_timeout_min setting; zero
+# disables the idle sweep.
+IDLE_LANE_TIMEOUT_S = 3600.0
+DEFAULT_IDLE_TIMEOUT_MIN = 60
+
+# How long a crashed lane gets to exit on SIGTERM during the startup sweep
+# before SIGKILL reaches its process group.
+ORPHAN_REAP_GRACE_S = 0.3
+
 # The pi version this build was tested against. A different version gets a
 # warning, never a refusal: the probe reports what it found.
 TESTED_PI = ("1.7.0",)

@@ -1,7 +1,7 @@
 name: hermes-pi-lane
 label: Hermes Pi Lane
 kind: standalone
-version: 0.1.0
+version: 0.2.0
 author: Akshxdev
 license: MIT
 platforms:
@@ -37,3 +37,9 @@ config_schema:
     type: bool
     default: false
     description: "Let other sessions read the status and the log of a lane. Driving a lane always needs its owner."
+  idle_timeout_min:
+    type: int
+    default: 60
+    min: 0
+    max: 1440
+    description: "Stop a lane after this many minutes with no activity. The store also ends crashed lanes at startup. 0 disables the idle sweep."
