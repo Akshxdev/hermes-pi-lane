@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 — 2026-12-02
+
+- The plugin now requires Hermes 0.22.3 or later. The per-call `cwd` fix calls
+  `ctx.session_cwd()`, and that method first appears in 0.22.3. On an older host
+  the call has no session directory to read, so the default folder is wrong.
+- No behaviour changes.
+
 ## 0.2.0 — 2026-12-01
 
 A lane now has a lifetime. The store stops a lane that sits idle, and it ends

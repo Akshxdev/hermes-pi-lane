@@ -5,9 +5,9 @@
 <h1 align="center">hermes-pi-lane ☤</h1>
 
 <p align="center">
-  <a href="../../releases"><img src="https://img.shields.io/badge/version-0.1.0-FFC531?style=for-the-badge" alt="Version 0.1.0"></a>
+  <a href="../../releases"><img src="https://img.shields.io/badge/version-0.2.1-FFC531?style=for-the-badge" alt="Version 0.2.1"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/pi-1.7.0-A8542E?style=for-the-badge" alt="Tested with pi 1.7.0"></a>
-  <a href="#requirements"><img src="https://img.shields.io/badge/hermes-%E2%89%A50.22.0-8B7A5A?style=for-the-badge" alt="Hermes 0.22.0 or later"></a>
+  <a href="#requirements"><img src="https://img.shields.io/badge/hermes-%E2%89%A50.22.3-8B7A5A?style=for-the-badge" alt="Hermes 0.22.3 or later"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3D1E0D?style=for-the-badge" alt="MIT license"></a>
 </p>
 
@@ -85,7 +85,8 @@ The doctor command reports two tools. A new session picks up both tools and the
 
 Make sure that these items are ready before you start:
 
-- Hermes 0.22.0 or later.
+- Hermes 0.22.3 or later. The per-call working directory reads
+  `ctx.session_cwd()`, which first appears in 0.22.3.
 - `pi` on `PATH`, or the plugin setting `pi_path` set to its absolute path.
 - A pi provider with valid credentials.
 - Python 3.10 or later. The plugin needs no third-party Python package.
