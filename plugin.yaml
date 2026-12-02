@@ -1,7 +1,7 @@
 name: hermes-pi-lane
 label: Hermes Pi Lane
 kind: standalone
-version: 0.2.0
+version: 0.2.1
 author: Akshxdev
 license: MIT
 platforms:
@@ -19,7 +19,7 @@ description: >
   the result. pi_lane keeps one pi child alive in RPC mode over a
   long-lived subprocess, so a run can be steered, followed up, aborted
   or stopped mid-turn.
-requires_hermes: ">=0.22.0"
+requires_hermes: ">=0.22.3"
 provides_tools:
   - pi_delegate
   - pi_lane
