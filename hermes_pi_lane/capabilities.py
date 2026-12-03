@@ -128,24 +128,14 @@ def probe(pi_path: str | None = None) -> dict:
             path=path,
         )
     version = parse_semver(version_text)
-    warnings: list[str] = []
-    if version is None:
-        warnings.append(
-            f"The pi version string {version_text!r} is not a plain semantic version. "
-            "The plugin assumes the RPC protocol of the tested version."
-        )
-    elif version[0] != config.TESTED_PI_MAJOR:
-        # Minor releases are compatible by design; a new major line is the
-        # only boundary worth a warning.
-        warnings.append(
-            f"pi {version_text} is outside the tested {config.TESTED_PI_MAJOR}.x line. "
-            "The plugin continues; if a command is rejected, report the fault "
-            "with the version."
-        )
+    # No version gate and no version warning. pi is a tool that ships often,
+    # and a real mismatch does not need a guess: it appears as a named
+    # command_rejected or protocol_error, with pi's own message. The version
+    # that pi reported travels in every result as evidence.
     return {
         "path": path,
         "version": version_text,
         "semver": list(version) if version else None,
         "tested": list(config.TESTED_PI),
-        "warnings": warnings,
+        "warnings": [],
     }

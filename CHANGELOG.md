@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3 — 2026-12-03
+
+- The plugin no longer warns on any pi version. pi ships often, and a real
+  protocol mismatch already appears as a named `command_rejected` or
+  `protocol_error` with pi's own message. `pi.version` remains in every result.
+- No other behaviour changes.
+
 ## 0.2.2 — 2026-12-03
 
 - A newer pi 1.x no longer produces a warning. Minor releases keep the RPC

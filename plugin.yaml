@@ -1,7 +1,7 @@
 name: hermes-pi-lane
 label: Hermes Pi Lane
 kind: standalone
-version: 0.2.2
+version: 0.2.3
 author: Akshxdev
 license: MIT
 platforms:

@@ -1,7 +1,7 @@
 ---
 name: pi-lane
 description: "Delegate coding to pi: one-shot, resumable, live RPC lane."
-version: 0.2.2
+version: 0.2.3
 author: Akshxdev
 license: MIT
 platforms: [linux, macos]
@@ -37,8 +37,7 @@ pi_delegate(prompt="The test in tests/test_api.py fails. Fix the cause. Run the 
 1. Read `status` first. `ok` means the run settled.
 2. Read `text`. It is the final assistant text only.
 3. Read `tool_calls` and `tokens`. The work is not visible in `text`.
-4. Read `pi.tested`. A warning means pi is outside the tested 1.x line. It is
-   not a fault.
+4. `pi.version` is the version pi reported. The plugin does not gate on it.
 5. If `status` is `timeout`, the session id is still in the result. Call
    `pi_delegate` again with that `session_id`.
 

@@ -18,23 +18,14 @@ def test_probe_reports_the_tested_build(capabilities, fake_pi):
     assert info["warnings"] == []
 
 
-def test_probe_warns_but_accepts_an_untested_build(capabilities, tmp_path):
-    newer = tmp_path / "pi-newer"
-    newer.write_text("#!/bin/sh\necho 2.0.0\n", encoding="utf-8")
-    newer.chmod(0o755)
-    info = capabilities.probe(str(newer))
-    assert info["version"] == "2.0.0"
-    assert info["warnings"], "a different major line must produce a warning"
-    assert "outside the tested 1.x line" in info["warnings"][0]
-
-
-def test_probe_accepts_a_newer_minor_without_a_warning(capabilities, tmp_path):
-    newer = tmp_path / "pi-1-8"
-    newer.write_text("#!/bin/sh\necho 1.8.0\n", encoding="utf-8")
-    newer.chmod(0o755)
-    info = capabilities.probe(str(newer))
-    assert info["version"] == "1.8.0"
-    assert info["warnings"] == [], "a newer 1.x is compatible by design"
+def test_probe_accepts_any_version_without_a_warning(capabilities, tmp_path):
+    for text in ("1.8.0", "2.0.0", "pi 3.4.5-beta", "not a version"):
+        binary = tmp_path / ("pi-" + text.replace(" ", "-").replace(".", "_"))
+        binary.write_text(f"#!/bin/sh\necho '{text}'\n", encoding="utf-8")
+        binary.chmod(0o755)
+        info = capabilities.probe(str(binary))
+        assert info["version"] == text
+        assert info["warnings"] == [], f"{text} must not produce a warning"
 
 
 def test_missing_binary_names_the_install_command(capabilities):
