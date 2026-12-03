@@ -129,18 +129,16 @@ def probe(pi_path: str | None = None) -> dict:
         )
     version = parse_semver(version_text)
     warnings: list[str] = []
-    # One tested version or several: take the span of what the tuple holds.
-    parsed = [v for v in (parse_semver(t) for t in config.TESTED_PI) if v]
-    low = min(parsed) if parsed else None
-    high = max(parsed) if parsed else None
     if version is None:
         warnings.append(
             f"The pi version string {version_text!r} is not a plain semantic version. "
             "The plugin assumes the RPC protocol of the tested version."
         )
-    elif low and high and (version < low or version > high):
+    elif version[0] != config.TESTED_PI_MAJOR:
+        # Minor releases are compatible by design; a new major line is the
+        # only boundary worth a warning.
         warnings.append(
-            f"pi {version_text} is not the version this build was tested with. "
+            f"pi {version_text} is outside the tested {config.TESTED_PI_MAJOR}.x line. "
             "The plugin continues; if a command is rejected, report the fault "
             "with the version."
         )

@@ -20,12 +20,21 @@ def test_probe_reports_the_tested_build(capabilities, fake_pi):
 
 def test_probe_warns_but_accepts_an_untested_build(capabilities, tmp_path):
     newer = tmp_path / "pi-newer"
-    newer.write_text("#!/bin/sh\necho 99.0.0\n", encoding="utf-8")
+    newer.write_text("#!/bin/sh\necho 2.0.0\n", encoding="utf-8")
     newer.chmod(0o755)
     info = capabilities.probe(str(newer))
-    assert info["version"] == "99.0.0"
-    assert info["warnings"], "an untested version must produce a warning"
-    assert "not the version this build was tested with" in info["warnings"][0]
+    assert info["version"] == "2.0.0"
+    assert info["warnings"], "a different major line must produce a warning"
+    assert "outside the tested 1.x line" in info["warnings"][0]
+
+
+def test_probe_accepts_a_newer_minor_without_a_warning(capabilities, tmp_path):
+    newer = tmp_path / "pi-1-8"
+    newer.write_text("#!/bin/sh\necho 1.8.0\n", encoding="utf-8")
+    newer.chmod(0o755)
+    info = capabilities.probe(str(newer))
+    assert info["version"] == "1.8.0"
+    assert info["warnings"] == [], "a newer 1.x is compatible by design"
 
 
 def test_missing_binary_names_the_install_command(capabilities):

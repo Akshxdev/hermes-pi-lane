@@ -173,6 +173,17 @@ def test_a_fault_after_the_id_is_chosen_returns_it(ctx, tools_module, fake_pi):
     assert out["session_id"]
 
 
+def test_a_version_warning_is_reported_once(tools_module):
+    tools_module._WARNED.clear()
+    warning = ["pi 2.0.0 is outside the tested 1.x line."]
+    first = tools_module._new_warnings("2.0.0", warning)
+    second = tools_module._new_warnings("2.0.0", warning)
+    other = tools_module._new_warnings("3.0.0", list(warning))
+    assert first == warning
+    assert second == [], "the same warning must not repeat on every call"
+    assert other == warning, "a different version still gets its warning"
+
+
 def test_both_tools_and_the_skill_are_registered(ctx):
     assert set(ctx.tools) == {"pi_delegate", "pi_lane"}
     assert "RPC" in ctx.tools["pi_lane"]["schema"]["description"]

@@ -204,12 +204,28 @@ def _store() -> LaneStore:
         return _STORE
 
 
+_WARNED: set[tuple[str, str]] = set()
+
+
+def _new_warnings(version: str, warnings: list[str]) -> list[str]:
+    """Return each version warning once per process.
+
+    Every result already carries the version. A warning that repeats on every
+    call spends tokens and trains the reader to ignore the field.
+    """
+    fresh: list[str] = []
+    for text in warnings:
+        key = (version, text)
+        if key in _WARNED:
+            continue
+        _WARNED.add(key)
+        fresh.append(text)
+    return fresh
+
+
 def _pi_info(pi_path: str | None) -> tuple[dict, list]:
-    try:
-        info = capabilities.probe(pi_path)
-    except PiLaneError as exc:
-        raise exc
-    return info, list(info.get("warnings") or [])
+    info = capabilities.probe(pi_path)
+    return info, _new_warnings(str(info.get("version") or ""), list(info.get("warnings") or []))
 
 
 # pi binds a session to a working directory. Keep the id to characters that are
