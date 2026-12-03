@@ -51,9 +51,11 @@ DEFAULT_IDLE_TIMEOUT_MIN = 60
 # before SIGKILL reaches its process group.
 ORPHAN_REAP_GRACE_S = 0.3
 
-# The pi version this build was tested against. A different version gets a
-# warning, never a refusal: the probe reports what it found.
+# The pi version this build was tested against. A different major line gets a
+# warning, never a refusal: the RPC protocol is stable inside one major line,
+# and pi ships minor releases often. A newer 1.x is accepted without a warning.
 TESTED_PI = ("1.7.0",)
+TESTED_PI_MAJOR = 1
 PI_PROBE_TIMEOUT_S = 15.0
 
 # A protocol line larger than this is treated as a fault, not buffered.

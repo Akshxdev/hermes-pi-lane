@@ -191,5 +191,5 @@ The plugin never adopts an orphan. It has no pipe to that process.
 
 ## Version policy
 
-The plugin is tested against pi 1.7.0. Any other version gives a warning, not a
-refusal. It refuses only when pi cannot run. A number alone never blocks the plugin.
+The plugin is tested against pi 1.7.0. A newer 1.x is accepted without a
+warning. A different major line gets one warning per process, not a refusal. It refuses only when pi cannot run. A number alone never blocks the plugin.

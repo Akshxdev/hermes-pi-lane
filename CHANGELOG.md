@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2 — 2026-12-03
+
+- A newer pi 1.x no longer produces a warning. Minor releases keep the RPC
+  protocol, so the check is on the major line: only a different major version
+  warns.
+- A version warning is reported once per process, not in every result. The
+  version still travels in every result as `pi.version`.
+
 ## 0.2.1 — 2026-12-02
 
 - The plugin now requires Hermes 0.22.3 or later. The per-call `cwd` fix calls
