@@ -101,11 +101,10 @@ did, and an ignored dialog would hang the lane.
 
 ## Version policy
 
-A version number is a claim, not a fact. The plugin is tested against pi 1.7.0.
-A newer 1.x is accepted without a warning, because minor releases keep the RPC
-protocol. A different major line gets one warning per process, never a refusal.
-It refuses only when pi cannot run. The tested version is recorded as evidence,
-not used as a gate.
+A version number is a claim, not a fact. The plugin is tested against pi 1.7.0,
+and it does not gate or warn on the version. pi ships often, and a real mismatch
+appears as a named fault with pi's own message. The tested version is recorded
+as evidence, and `pi.version` travels in every result.
 
 ## What was cut
 

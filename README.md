@@ -5,7 +5,7 @@
 <h1 align="center">hermes-pi-lane ☤</h1>
 
 <p align="center">
-  <a href="../../releases"><img src="https://img.shields.io/badge/version-0.2.2-FFC531?style=for-the-badge" alt="Version 0.2.2"></a>
+  <a href="../../releases"><img src="https://img.shields.io/badge/version-0.2.3-FFC531?style=for-the-badge" alt="Version 0.2.3"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/pi-1.7.0-A8542E?style=for-the-badge" alt="Tested with pi 1.7.0"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/hermes-%E2%89%A50.22.3-8B7A5A?style=for-the-badge" alt="Hermes 0.22.3 or later"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3D1E0D?style=for-the-badge" alt="MIT license"></a>
@@ -108,9 +108,9 @@ pi auth check --provider <name> --json
 | pi | 1.7.0 |
 | Hermes | 0.23.5 |
 
-The plugin is tested against pi 1.7.0. A newer 1.x is accepted without a
-warning, because minor releases keep the RPC protocol. A different major line
-gets one warning per process, not a refusal.
+The plugin is tested against pi 1.7.0. It does not gate or warn on the version:
+pi ships often, and a real mismatch appears as a named fault with pi's own
+message. The version that pi reports is in every result as `pi.version`.
 
 ## How it works
 
